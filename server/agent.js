@@ -8,6 +8,175 @@ const activeAgents = new Map();
 
 const { callLLM, listModels } = require('./llm');
 const { runTool, TOOL_DEFINITIONS } = require('./tools');
+
+/** Max attempts per agent step for LLM transport errors (independent of output validation retries). */
+const MAX_LLM_TRANSPORT_RETRIES = 3;
+/** Max attempts to get a valid, executable agent response (empty, unparseable, invalid tool). */
+const MAX_AGENT_OUTPUT_RETRIES = 3;
+
+const toolNameSet = new Set(TOOL_DEFINITIONS.map((t) => t.name));
+// Implemented in runTool() but omitted from TOOL_DEFINITIONS (legacy browser helper).
+toolNameSet.add('perform_browser_task');
+
+function logAgentEvent(kind, detail, meta = {}) {
+    const extra = Object.keys(meta).length ? ` ${JSON.stringify(meta)}` : '';
+    console.log(`[Agent] ${kind}: ${detail}${extra}`);
+}
+
+function isEmptyLlmOutput(raw) {
+    if (raw == null) return true;
+    if (typeof raw === 'string') return !raw.trim();
+    if (typeof raw === 'object') {
+        if (raw.tool_calls && Array.isArray(raw.tool_calls) && raw.tool_calls.length) return false;
+        const s = JSON.stringify(raw);
+        return !s || s === '{}' || s === 'null';
+    }
+    return false;
+}
+
+function validateToolCallsList(toolCalls) {
+    if (!Array.isArray(toolCalls) || toolCalls.length === 0) {
+        return { ok: false, reason: 'no_tool_calls' };
+    }
+    for (const tc of toolCalls) {
+        const name = tc?.function?.name || tc?.name;
+        if (!name || !toolNameSet.has(name)) {
+            return { ok: false, reason: `unknown_tool:${name || '(missing)'}` };
+        }
+    }
+    return { ok: true };
+}
+
+/**
+ * Validate parsed agent JSON before execution (tool name must exist).
+ */
+function validateParsedForExecution(parsed) {
+    if (!parsed || typeof parsed !== 'object') {
+        return { ok: false, reason: 'not_an_object' };
+    }
+    if (!parsed.type) {
+        return { ok: false, reason: 'missing_type' };
+    }
+    const t = parsed.type;
+    if (t === 'thought') {
+        return typeof parsed.content === 'string' && parsed.content.trim()
+            ? { ok: true }
+            : { ok: false, reason: 'empty_thought' };
+    }
+    if (t === 'final') {
+        return typeof parsed.content === 'string'
+            ? { ok: true }
+            : { ok: false, reason: 'final_without_content' };
+    }
+    if (t === 'action') {
+        const tool = parsed.tool;
+        if (!tool || typeof tool !== 'string') {
+            return { ok: false, reason: 'missing_tool' };
+        }
+        if (!toolNameSet.has(tool)) {
+            return { ok: false, reason: `unknown_tool:${tool}` };
+        }
+        return { ok: true };
+    }
+    if (t === 'diff_request') {
+        const risk = parsed.riskLevel;
+        const riskOk = risk == null || ['low', 'medium', 'high'].includes(String(risk).toLowerCase());
+        return parsed.filePath && parsed.diff && riskOk
+            ? { ok: true }
+            : { ok: false, reason: 'diff_request_incomplete' };
+    }
+    if (t === 'delegate') {
+        return { ok: true };
+    }
+    return { ok: false, reason: `unsupported_type:${t}` };
+}
+
+function buildOutputRetryUserMessage(cause, attemptIndex) {
+    const base =
+        'Your previous reply failed validation or was empty. Respond with a single JSON object only. ';
+    const fmt =
+        'Use {"type":"thought","content":"..."} to reason, {"type":"action","tool":"<name>","args":{...}} with a known tool name, or {"type":"final","content":"..."} when done.';
+    const hint =
+        cause.includes('unknown_tool')
+            ? ` Invalid tool — use only tools listed in the system prompt (e.g. read_file, list_files). (${cause})`
+            : cause.includes('empty')
+                ? ' Do not send an empty response.'
+                : ` (${cause})`;
+    return `${base}${fmt}${hint} (Recovery attempt ${attemptIndex + 1}/${MAX_AGENT_OUTPUT_RETRIES})`;
+}
+
+function summarizePatchStats(diffText) {
+    const s = String(diffText || '');
+    const lines = s.split('\n');
+    let added = 0;
+    let removed = 0;
+    const files = new Set();
+    for (const line of lines) {
+        if (line.startsWith('+++ ') || line.startsWith('--- ')) continue;
+        if (line.startsWith('+')) added++;
+        if (line.startsWith('-')) removed++;
+        if (line.startsWith('diff --git ')) {
+            const m = line.match(/^diff --git a\/(.+?) b\/(.+)$/);
+            if (m) files.add(m[2]);
+        }
+    }
+    return { added, removed, filesChanged: files.size || 1 };
+}
+
+function isMeaningfulDiff(diffText) {
+    const s = String(diffText || '');
+    if (!s.trim()) return false;
+    const stats = summarizePatchStats(s);
+    const hasHunk = s.includes('\n@@') || s.startsWith('@@');
+    return (stats.added + stats.removed) > 0 && hasHunk;
+}
+
+function estimateRiskLevel(diffText) {
+    const d = String(diffText || '');
+    const { added, removed, filesChanged } = summarizePatchStats(d);
+    const touchConfig = /(package\.json|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|tsconfig|webpack|vite|docker|\.env|config)/i.test(d);
+    const touchServerOrEntry = /(index\.js|main\.js|server\/|extension\/src\/extension\.ts)/i.test(d);
+    const size = added + removed;
+    if (size > 250 || filesChanged >= 4 || touchConfig || touchServerOrEntry) return 'high';
+    if (size > 80 || filesChanged >= 2) return 'medium';
+    return 'low';
+}
+
+function enrichDiffRequest(payload) {
+    const base = payload && typeof payload === 'object' ? payload : {};
+    const diff = String(base.diff || '');
+    const stats = summarizePatchStats(diff);
+    const explanations = Array.isArray(base.explanations)
+        ? base.explanations
+            .map((e) => (e && typeof e === 'object' ? e : null))
+            .filter(Boolean)
+            .map((e, i) => ({
+                title: String(e.title || `Change ${i + 1}`),
+                description: String(e.description || ''),
+                filePath: e.filePath ? String(e.filePath) : undefined
+            }))
+            .filter((e) => e.description.trim())
+        : [];
+    if (explanations.length === 0) {
+        explanations.push({
+            title: 'Patch update',
+            description: `Applies code changes in ${stats.filesChanged} file(s) with +${stats.added}/-${stats.removed} line delta.`,
+            filePath: base.filePath ? String(base.filePath) : undefined
+        });
+    }
+    const riskLevel = ['low', 'medium', 'high'].includes(String(base.riskLevel || '').toLowerCase())
+        ? String(base.riskLevel).toLowerCase()
+        : estimateRiskLevel(diff);
+    const impactSummary = String(base.impactSummary || '').trim()
+        || `Touches ${stats.filesChanged} file(s), adds ${stats.added} and removes ${stats.removed} lines.`;
+    return {
+        ...base,
+        type: 'diff_request',
+        explanations,
+        riskLevel,
+        impactSummary
+    };
+}
 const { MAX_HISTORY_MESSAGES, CONTEXT_WINDOW_SIZE, LLM_PROVIDER, SWARM_MAX_WORKERS, SWARM_VISION_MODEL, MAX_AGENT_RESPONSE_TOKENS } = require('./config.js');
 const { trimForContextWindow, truncateToolResult, shouldAutoCompact, compactConversation, estimateMessagesTokens, saveSessionSummary, buildMemoryContext } = require('./context-manager.js');
 const { saveConversation, getProjectContextSummary, discoverProjectType } = require('./store.js');
@@ -245,8 +414,8 @@ RESPONSE FORMAT — Respond with exactly ONE JSON object per turn:
 {"type":"action","tool":"tool_name","args":{...}}
   Execute a tool. You will receive the observation result in the next turn.
 
-{"type":"diff_request","filePath":"path","diff":"unified diff"}
-  Propose a file change for user review (Agent mode only).
+{"type":"diff_request","filePath":"path","diff":"unified diff","explanations":[{"title":"...","description":"...","filePath":"..."}],"riskLevel":"low|medium|high","impactSummary":"..."}
+  Propose a file change for user review (Agent mode only). Include explanations, riskLevel, and impactSummary for UI rendering.
 
 {"type":"final","content":"response to user"}
   ONLY when ALL tasks are COMPLETE. Summarize what you did.
@@ -276,6 +445,7 @@ CRITICAL RULES:
 - After errors, RECOVER: try a different approach, don't give up.
 - If context gets large, use memory_write to persist important findings.
 - Make surgical, targeted changes. Don't rewrite entire files.
+- When asked to improve/refactor UI or UX, implement concrete visual/structural improvements (layout, styling, semantics, accessibility) rather than only fixing a trivial syntax issue.
 
 CONTEXT FILE HANDLING:
 When the user provides a file via File: <path> with a code block:
@@ -502,9 +672,16 @@ async function runAgent({
             consecutiveStepsWithoutAction: 0,
             stopRequested: false,
             swarmDisabled: false,
-            useFullLimits
+            useFullLimits,
+            _agentRunning: false
         };
         activeAgents.set(sessionId, state);
+        try {
+            const si = require('./semantic-index');
+            if (si.isSemanticEnabled()) si.startWatcher(wsRoot);
+        } catch (e) {
+            console.warn('[Agent] semantic watcher:', e.message || e);
+        }
         console.log(`[Agent] Session ${sessionId} initialized (${agentPlus ? 'Agent+' : 'Agent'}, ${useFullLimits ? 'full' : 'fast'}): projectMap=${projectMap.length}c, rules=${projectRules.length}c, autoCtx=${autoCtx.length}c`);
     } else {
         state.useFullLimits = true;
@@ -514,12 +691,21 @@ async function runAgent({
         }
     }
 
+    if (state._agentRunning) {
+        send({
+            type: 'final',
+            content: 'Another agent run is already in progress for this session. Stop the current run or wait for it to finish before sending a new message.'
+        });
+        return;
+    }
+    state._agentRunning = true;
+    try {
     // Reset step counter for each new run (new message or resumed after approval)
     state.step = 0;
     state.consecutiveFinals = 0;
     state.consecutiveStepsWithoutAction = 0;
     state._compactedThisRun = false;
-    // Allows /stop-agent to immediately abort an in-flight LLM HTTP request.
+    // Allows /stop-agent to immediately abort an in-flight LLM HTTP request (must be after concurrent-run guard).
     state.llmAbortController = new AbortController();
 
     // Even if the server passes a high maxSteps, we cap it for fast/non-complex runs.
@@ -533,7 +719,7 @@ async function runAgent({
 
     // --- ReAct Loop ---
     // No fixed step limit for local use; stop on: final, diff_request (Agent), no-progress, or safety cap
-    for (; state.step < effectiveMaxSteps; state.step++) {
+    agentStep: for (; state.step < effectiveMaxSteps; state.step++) {
         if (state.stopRequested) {
             saveContextCheckpoint(state, resolvedModel);
             send({ type: 'final', content: 'Agent stopped by user.' });
@@ -570,117 +756,220 @@ async function runAgent({
             saveContextCheckpoint(state, resolvedModel);
         }
 
-        const trimmedMessages = trimForContextWindow(messages, CONTEXT_BUDGET);
-
         let raw;
-        try {
-            const useFull = state.useFullLimits === true;
-            raw = await callLLM({
-                model: resolvedModel,
-                messages: trimmedMessages,
-                options: {
-                    expect_json: true,
-                    signal: state.llmAbortController?.signal,
-                    temperature: useFull ? (state.agentPlus ? 0.5 : 0.2) : (state.agentPlus ? 0.4 : 0.15),
-                    max_tokens: useFull ? 4096 : MAX_AGENT_RESPONSE_TOKENS,
-                    timeout: state.agentPlus ? 300000 : 180000
-                }
-            });
-            state.retryCount = 0;
-        } catch (err) {
-            const aborted = state.stopRequested
-                || err?.name === 'AbortError'
-                || err?.code === 'ERR_CANCELED';
-            if (aborted) {
+        let parsed;
+        let usedNativeToolCalls = false;
+
+        outputRetry: for (let outAttempt = 0; outAttempt < MAX_AGENT_OUTPUT_RETRIES; outAttempt++) {
+            if (state.stopRequested) {
                 saveContextCheckpoint(state, resolvedModel);
                 send({ type: 'final', content: 'Agent stopped by user.' });
                 state.stopRequested = false;
                 return;
             }
-            const errData = err?.response?.data;
-            const details = errData ? (typeof errData === 'string' ? errData : JSON.stringify(errData)) : (err?.message || String(err));
+            state.retryCount = 0;
+            const trimmedForCall = trimForContextWindow(messages, CONTEXT_BUDGET);
+            llmTransport: while (true) {
+                try {
+                    const useFull = state.useFullLimits === true;
+                    raw = await callLLM({
+                        model: resolvedModel,
+                        messages: trimmedForCall,
+                        options: {
+                            expect_json: true,
+                            signal: state.llmAbortController?.signal,
+                            temperature: useFull ? (state.agentPlus ? 0.5 : 0.2) : (state.agentPlus ? 0.4 : 0.15),
+                            max_tokens: useFull ? 4096 : MAX_AGENT_RESPONSE_TOKENS,
+                            timeout: state.agentPlus ? 300000 : 180000
+                        }
+                    });
+                    state.retryCount = 0;
+                    break llmTransport;
+                } catch (err) {
+                    const aborted = state.stopRequested
+                        || err?.name === 'AbortError'
+                        || err?.code === 'ERR_CANCELED';
+                    if (aborted) {
+                        saveContextCheckpoint(state, resolvedModel);
+                        send({ type: 'final', content: 'Agent stopped by user.' });
+                        state.stopRequested = false;
+                        return;
+                    }
+                    const errData = err?.response?.data;
+                    const details = errData ? (typeof errData === 'string' ? errData : JSON.stringify(errData)) : (err?.message || String(err));
+                    const detailsStr = String(details);
 
-            if (state.retryCount < 2 && !details.includes('not found') && !details.includes('does not exist')) {
-                state.retryCount = (state.retryCount || 0) + 1;
-                console.warn(`[Agent] LLM call failed (attempt ${state.retryCount}), retrying: ${details}`);
-                send({ type: 'thought', content: `Retrying (attempt ${state.retryCount + 1})...` });
-                continue;
-            }
+                    if (state.retryCount < MAX_LLM_TRANSPORT_RETRIES - 1 && !detailsStr.includes('not found') && !detailsStr.includes('does not exist')) {
+                        state.retryCount = (state.retryCount || 0) + 1;
+                        logAgentEvent('llm_transport_retry', `will retry (${state.retryCount}/${MAX_LLM_TRANSPORT_RETRIES - 1})`, { detail: detailsStr.slice(0, 240) });
+                        console.warn(`[Agent] LLM call failed (attempt ${state.retryCount}), retrying: ${detailsStr}`);
+                        send({ type: 'thought', content: `Retrying (attempt ${state.retryCount + 1})...` });
+                        continue llmTransport;
+                    }
 
-            let hint = '';
-            if (details.includes('not found')) {
-                hint = `\n\nModel "${resolvedModel || 'default'}" not available. Pull it: ollama pull ${resolvedModel || '<model>'}`;
-            }
-            saveContextCheckpoint(state, resolvedModel);
-            send({ type: 'final', content: `LLM call failed: ${details}${hint}` });
-            return;
-        }
-
-        // Handle native tool_calls (OpenAI format)
-        if (raw && typeof raw === 'object' && raw.tool_calls) {
-            state.consecutiveStepsWithoutAction = 0;
-            for (const tc of raw.tool_calls) {
-                const fn = tc.function || {};
-                let parsedArgs = {};
-                try { parsedArgs = JSON.parse(fn.arguments || '{}'); } catch { }
-                const parsed = { type: 'action', tool: fn.name, args: parsedArgs };
-
-                send(parsed);
-                messages.push({ role: 'assistant', content: JSON.stringify(parsed) });
-
-                const result = await executeToolAction(parsed, state, send, messages);
-                if (result === 'stop') return;
-            }
-            continue;
-        }
-
-        // Parse JSON response
-        const rawStr = typeof raw === 'string' ? raw : JSON.stringify(raw);
-        let jsonStr = extractAgentJson(rawStr) || rawStr;
-        let parsed;
-
-        try {
-            parsed = JSON.parse(jsonStr);
-        } catch {
-            try {
-                const fixed = String(jsonStr || '')
-                    .replace(/^<\|[^>]+?\|>.*?<\|message\|>/s, '')
-                    .trim();
-                const wrapped = fixed.startsWith('{') ? fixed : `{${fixed}`;
-                jsonStr = wrapped.endsWith('}') ? wrapped : `${wrapped}}`;
-                parsed = JSON.parse(jsonStr);
-            } catch {
-                parsed = parseWrappedAction(rawStr) || parseWrappedAction(jsonStr);
-                if (!parsed) {
-                    const textResponse = String(rawStr || '').trim();
-                    const salvaged = salvageNonJsonResponse(textResponse);
-                    if (salvaged) {
-                        parsed = salvaged;
-                    } else if (textResponse) {
-                        // Non-JSON text — don't treat as final immediately, nudge the model
-                        messages.push({
-                            role: 'assistant',
-                            content: textResponse
-                        });
+                    let hint = '';
+                    if (detailsStr.includes('not found')) {
+                        hint = `\n\nModel "${resolvedModel || 'default'}" not available. Pull it: ollama pull ${resolvedModel || '<model>'}`;
+                    }
+                    logAgentEvent('llm_transport_failure', detailsStr.slice(0, 400), { outputAttempt: outAttempt + 1, exhausted: true });
+                    if (outAttempt < MAX_AGENT_OUTPUT_RETRIES - 1) {
                         messages.push({
                             role: 'user',
-                            content: 'You must respond with valid JSON. Use {"type":"action","tool":"tool_name","args":{}} to take action, or {"type":"thought","content":"..."} to reason. Do NOT output plain text.'
+                            content: buildOutputRetryUserMessage(`llm_transport:${detailsStr.slice(0, 160)}`, outAttempt)
                         });
-                        continue;
-                    } else {
-                        send({ type: 'final', content: 'No response from model.' });
-                        return;
+                        continue outputRetry;
+                    }
+                    saveContextCheckpoint(state, resolvedModel);
+                    send({ type: 'final', content: `LLM call failed: ${detailsStr}${hint}` });
+                    return;
+                }
+            }
+
+            if (typeof raw === 'string' && raw.trim()) {
+                logAgentEvent('llm_raw', 'string', { step: state.step, attempt: outAttempt + 1, length: raw.length });
+            } else if (raw && typeof raw === 'object' && raw.tool_calls) {
+                logAgentEvent('llm_raw', 'native_tool_calls', { step: state.step, attempt: outAttempt + 1, n: raw.tool_calls.length });
+            } else {
+                logAgentEvent('llm_raw', 'object_or_empty', { step: state.step, attempt: outAttempt + 1 });
+            }
+
+            if (isEmptyLlmOutput(raw)) {
+                logAgentEvent('output_failure', 'empty_response', { step: state.step, attempt: outAttempt + 1 });
+                send({ type: 'thought', content: `Empty model output (attempt ${outAttempt + 1}/${MAX_AGENT_OUTPUT_RETRIES}).` });
+                if (outAttempt < MAX_AGENT_OUTPUT_RETRIES - 1) {
+                    messages.push({ role: 'user', content: buildOutputRetryUserMessage('empty_response', outAttempt) });
+                    continue outputRetry;
+                }
+                saveContextCheckpoint(state, resolvedModel);
+                send({ type: 'final', content: 'No response from model after multiple attempts.' });
+                return;
+            }
+
+            if (raw && typeof raw === 'object' && raw.tool_calls) {
+                const tv = validateToolCallsList(raw.tool_calls);
+                if (!tv.ok) {
+                    logAgentEvent('output_failure', 'invalid_tool_calls', { reason: tv.reason, step: state.step, attempt: outAttempt + 1 });
+                    send({ type: 'thought', content: `Invalid tool call (${tv.reason}). Retrying...` });
+                    if (outAttempt < MAX_AGENT_OUTPUT_RETRIES - 1) {
+                        messages.push({ role: 'user', content: buildOutputRetryUserMessage(tv.reason, outAttempt) });
+                        continue outputRetry;
+                    }
+                    saveContextCheckpoint(state, resolvedModel);
+                    send({ type: 'final', content: `Invalid tool calls after ${MAX_AGENT_OUTPUT_RETRIES} attempts: ${tv.reason}` });
+                    return;
+                }
+                usedNativeToolCalls = true;
+                break outputRetry;
+            }
+
+            const rawStr = typeof raw === 'string' ? raw : JSON.stringify(raw);
+            let jsonStr = extractAgentJson(rawStr) || rawStr;
+
+            try {
+                parsed = JSON.parse(jsonStr);
+            } catch {
+                try {
+                    const fixed = String(jsonStr || '')
+                        .replace(/^<\|[^>]+?\|>.*?<\|message\|>/s, '')
+                        .trim();
+                    const wrapped = fixed.startsWith('{') ? fixed : `{${fixed}`;
+                    jsonStr = wrapped.endsWith('}') ? wrapped : `${wrapped}}`;
+                    parsed = JSON.parse(jsonStr);
+                } catch {
+                    parsed = parseWrappedAction(rawStr) || parseWrappedAction(jsonStr);
+                    if (!parsed) {
+                        const textResponse = String(rawStr || '').trim();
+                        const salvaged = salvageNonJsonResponse(textResponse);
+                        if (salvaged) {
+                            parsed = salvaged;
+                        } else if (textResponse) {
+                            logAgentEvent('output_failure', 'non_json_unrecoverable', { step: state.step, attempt: outAttempt + 1, preview: textResponse.slice(0, 160) });
+                            messages.push({ role: 'assistant', content: textResponse });
+                            if (outAttempt < MAX_AGENT_OUTPUT_RETRIES - 1) {
+                                messages.push({ role: 'user', content: buildOutputRetryUserMessage('invalid_json_plain_text', outAttempt) });
+                                continue outputRetry;
+                            }
+                            messages.push({
+                                role: 'user',
+                                content: 'You must respond with valid JSON. Use {"type":"action","tool":"tool_name","args":{}} to take action, or {"type":"thought","content":"..."} to reason. Do NOT output plain text.'
+                            });
+                            continue agentStep;
+                        } else {
+                            logAgentEvent('output_failure', 'empty_after_parse_attempts', { step: state.step, attempt: outAttempt + 1 });
+                            if (outAttempt < MAX_AGENT_OUTPUT_RETRIES - 1) {
+                                messages.push({ role: 'user', content: buildOutputRetryUserMessage('empty_response', outAttempt) });
+                                continue outputRetry;
+                            }
+                            saveContextCheckpoint(state, resolvedModel);
+                            send({ type: 'final', content: 'No response from model.' });
+                            return;
+                        }
                     }
                 }
             }
+
+            if (parsed && !parsed.type) {
+                if (parsed.filePath && parsed.diff) parsed.type = 'diff_request';
+                else if (parsed.tool) parsed.type = 'action';
+                else if (parsed.name) { parsed.type = 'action'; parsed.tool = parsed.name; }
+                else if (parsed.content && !parsed.tool) parsed.type = 'thought';
+            }
+
+            const pv = validateParsedForExecution(parsed);
+            if (!pv.ok) {
+                logAgentEvent('output_failure', 'parsed_validation_failed', { reason: pv.reason, step: state.step, attempt: outAttempt + 1 });
+                send({ type: 'thought', content: `Response failed validation (${pv.reason}). Retrying...` });
+                if (outAttempt < MAX_AGENT_OUTPUT_RETRIES - 1) {
+                    messages.push({ role: 'user', content: buildOutputRetryUserMessage(pv.reason, outAttempt) });
+                    continue outputRetry;
+                }
+                saveContextCheckpoint(state, resolvedModel);
+                send({ type: 'final', content: `Could not get a valid agent response after ${MAX_AGENT_OUTPUT_RETRIES} attempts: ${pv.reason}` });
+                return;
+            }
+
+            if (parsed.type === 'thought' && typeof parsed.content === 'string' && parsed.content.trim()) {
+                logAgentEvent('reasoning', parsed.content.slice(0, 500), { step: state.step, totalLen: parsed.content.length });
+            }
+
+            break outputRetry;
         }
 
-        // Ensure type field
-        if (parsed && !parsed.type) {
-            if (parsed.filePath && parsed.diff) parsed.type = 'diff_request';
-            else if (parsed.tool) parsed.type = 'action';
-            else if (parsed.name) { parsed.type = 'action'; parsed.tool = parsed.name; }
-            else if (parsed.content && !parsed.tool) parsed.type = 'thought';
+        if (!usedNativeToolCalls && parsed == null) {
+            logAgentEvent('output_failure', 'no_valid_output_after_retries', { step: state.step });
+            saveContextCheckpoint(state, resolvedModel);
+            send({ type: 'final', content: 'Internal error: no valid model output after retries.' });
+            return;
+        }
+
+        if (state.stopRequested) {
+            saveContextCheckpoint(state, resolvedModel);
+            send({ type: 'final', content: 'Agent stopped by user.' });
+            state.stopRequested = false;
+            return;
+        }
+
+        if (usedNativeToolCalls) {
+            state.consecutiveStepsWithoutAction = 0;
+            for (const tc of raw.tool_calls) {
+                if (state.stopRequested) {
+                    saveContextCheckpoint(state, resolvedModel);
+                    send({ type: 'final', content: 'Agent stopped by user.' });
+                    state.stopRequested = false;
+                    return;
+                }
+                const fn = tc.function || {};
+                let parsedArgs = {};
+                try { parsedArgs = JSON.parse(fn.arguments || '{}'); } catch { }
+                const actionParsed = { type: 'action', tool: fn.name, args: parsedArgs };
+
+                send(actionParsed);
+                messages.push({ role: 'assistant', content: JSON.stringify(actionParsed) });
+
+                const result = await executeToolAction(actionParsed, state, send, messages);
+                if (result === 'stop') return;
+            }
+            continue;
         }
 
         // Track plan from thoughts
@@ -727,11 +1016,15 @@ async function runAgent({
 
         // Send to UI
         if (parsed.type === 'diff_request') {
-            send({ ...parsed, sessionId });
+            const dr = enrichDiffRequest(parsed);
+            send({ ...dr, sessionId });
         } else {
             send(parsed);
         }
 
+        if (parsed.type === 'diff_request') {
+            parsed = enrichDiffRequest(parsed);
+        }
         messages.push({ role: 'assistant', content: JSON.stringify(parsed) });
 
         // Handle FINAL — but only truly stop if no more tasks remain
@@ -786,6 +1079,12 @@ async function runAgent({
 
         // Tool execution
         if (parsed.type === 'action') {
+            if (state.stopRequested) {
+                saveContextCheckpoint(state, resolvedModel);
+                send({ type: 'final', content: 'Agent stopped by user.' });
+                state.stopRequested = false;
+                return;
+            }
             state.consecutiveFinals = 0;
             state.consecutiveStepsWithoutAction = 0;
             const result = await executeToolAction(parsed, state, send, messages);
@@ -810,6 +1109,9 @@ async function runAgent({
     saveContextCheckpoint(state, resolvedModel);
     try { await autoSaveWithSummary(sessionId, messages, resolvedModel, state.model); } catch { }
     send({ type: 'final', content: 'Stopped after many steps to avoid long runs. Send a follow-up to continue.' });
+    } finally {
+        state._agentRunning = false;
+    }
 }
 
 /** Task type for picking the best model from available ones (Ollama/LM Studio/etc.). */
@@ -1009,7 +1311,13 @@ async function executeToolAction(parsed, state, send, messages) {
                 const root = state.workspaceRoot || process.cwd();
                 const filePath = resolvePathInWorkspace(root, parsed.args.filePath);
                 const relPath = path.relative(root, filePath).replace(/\\/g, '/');
-                const dr = { type: 'diff_request', filePath: relPath, diff: parsed.args.diff };
+                const dr = enrichDiffRequest({ type: 'diff_request', filePath: relPath, diff: parsed.args.diff });
+                if (!isMeaningfulDiff(dr.diff)) {
+                    const msg = 'Diff contains no effective code changes. Generate a patch with actual line edits before requesting approval.';
+                    messages.push({ role: 'tool', content: JSON.stringify({ type: 'observation', content: msg }) });
+                    send({ type: 'observation', content: { error: msg } });
+                    return 'continue';
+                }
                 send({ ...dr, sessionId: state.sessionId });
                 state.pendingDiff = dr;
                 return 'stop';
@@ -1021,7 +1329,13 @@ async function executeToolAction(parsed, state, send, messages) {
                 const before = fs.existsSync(abs) ? fs.readFileSync(abs, 'utf8') : '';
                 const after = String(parsed.args.content);
                 const patch = createTwoFilesPatch(filePath, filePath, before, after, '', '', { context: 3 });
-                const dr = { type: 'diff_request', filePath, diff: patch };
+                const dr = enrichDiffRequest({ type: 'diff_request', filePath, diff: patch });
+                if (!isMeaningfulDiff(dr.diff)) {
+                    const msg = 'No file changes were generated for write_file. Re-check the requested modifications and try again.';
+                    messages.push({ role: 'tool', content: JSON.stringify({ type: 'observation', content: msg }) });
+                    send({ type: 'observation', content: { error: msg } });
+                    return 'continue';
+                }
                 send({ ...dr, sessionId: state.sessionId });
                 state.pendingDiff = dr;
                 return 'stop';
@@ -1035,7 +1349,13 @@ async function executeToolAction(parsed, state, send, messages) {
                 const replace = String(parsed.args.replace ?? '');
                 const after = before.includes(search) ? before.replace(search, replace) : before;
                 const patch = createTwoFilesPatch(filePath, filePath, before, after, '', '', { context: 3 });
-                const dr = { type: 'diff_request', filePath, diff: patch };
+                const dr = enrichDiffRequest({ type: 'diff_request', filePath, diff: patch });
+                if (!isMeaningfulDiff(dr.diff)) {
+                    const msg = 'replace_in_file produced no changes (search text not found or replacement identical).';
+                    messages.push({ role: 'tool', content: JSON.stringify({ type: 'observation', content: msg }) });
+                    send({ type: 'observation', content: { error: msg } });
+                    return 'continue';
+                }
                 send({ ...dr, sessionId: state.sessionId });
                 state.pendingDiff = dr;
                 return 'stop';
@@ -1046,6 +1366,10 @@ async function executeToolAction(parsed, state, send, messages) {
         result = await runTool(parsed.tool, parsed.args || {}, { workspaceRoot: state.workspaceRoot, autoMode: true });
     } catch (e) {
         result = { error: String(e) };
+    }
+
+    if (result && typeof result === 'object' && result.error) {
+        logAgentEvent('tool_failure', parsed.tool, { error: String(result.error).slice(0, 400) });
     }
 
     const truncatedResult = truncateToolResult(result);

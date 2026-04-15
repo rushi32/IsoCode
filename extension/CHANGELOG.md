@@ -4,10 +4,22 @@ All notable changes to the IsoCode VS Code extension are documented here. The pr
 
 ---
 
-## [1.0.1] — Current
+## [1.0.2] — Current
 
 ### Added
 
+- **Bundled agent server (embedded mode)**: The Node HTTP server is copied into `extension/server/` at build time and started automatically when the extension runs (`isocode.useEmbeddedServer`, default on). Uses `ELECTRON_RUN_AS_NODE` with VS Code’s runtime; port prefers `isocode.embeddedServerPort` (default 3000) and advances on `EADDRINUSE`. Set `isocode.useEmbeddedServer` to `false` to use `isocode.serverUrl` with a manually started server (`npm start` from repo root).
+- **First-run onboarding**: Welcome panel with Ollama/LM Studio steps, external links (opened via the host), **Test connection** (`/health` + `/models`), **Open settings**, and **Don’t show again** (persisted in webview state). Health-driven status and provider hints from the server.
+- **API**: `GET /health` includes **`setupHints`** (install URLs, pull example, captions) by LLM provider for the onboarding UI.
+- **Onboarding API + flow enhancements**:
+  - `GET /onboarding/status`: detects Ollama CLI installation (`ollama --version`), returns install guide by OS, provider health, auto-detected models, and recommended model.
+  - `POST /onboarding/ollama/pull`: one-click model pull from UI (default `qwen2.5-coder:7b`).
+  - `POST /onboarding/test-sample`: sample prompt smoke test for active backend/model.
+  - Webview onboarding now shows CLI detection status, conditional install guide, model detection hints, and pull/test feedback.
+- **Command palette workflow integration (slash commands)**:
+  - Added workflow-mapped `/fix`, `/refactor`, `/optimize` commands.
+  - Each command emits a structured agent workflow prompt (goal, execution requirements, output requirements) and runs in Agent mode automatically.
+  - Input autocomplete now supports slash command suggestions at the start of the prompt.
 - **Adaptive speed vs quality**: Agent detects simple vs long/complex queries. Simple queries use a fast path (lower max_tokens, capped project map, smaller auto-context) for quicker responses; long messages, complex keywords (refactor, review, implement, etc.), multi-step phrasing, or any follow-up turn use the full path (4096 max_tokens, full context) so complex task performance is unchanged.
 - **Config**: `MAX_AGENT_RESPONSE_TOKENS` (default 1536) for simple-query reply cap; documented in `.env.example`.
 - **ACP adapter command**: Root script `npm run acp-adapter` to run `server/acp-adapter.js` for ACP-compatible IDEs.
@@ -19,6 +31,12 @@ All notable changes to the IsoCode VS Code extension are documented here. The pr
 - **Startup**: Project index and project rules load in parallel (`Promise.all`) for faster session init.
 - **Simple-query path**: Lower temperature (0.15 Agent / 0.4 Agent+), project map capped at 2000 chars, auto-context 2500 chars, checkpoint 1000 chars when the query is classified as simple.
 - **Extension UI refresh**: Buttons and controls updated with modern, higher-contrast styling (mode pills, send/stop, icon buttons, diff actions), improved hover/active/focus states, and cleaner spacing for better usability.
+- **Diff approval payload + rendering**:
+  - `diff_request` now supports structured metadata for UI rendering:
+    - `explanations[]` (per-change rationale),
+    - `riskLevel` (`low|medium|high`),
+    - `impactSummary` (codebase impact overview).
+  - UI diff cards now render risk badges, change explanations, and impact summary above unified diff content.
 - **README hero**: Switched to a cleaner light banner (`assets/isocode-banner-light.svg`) with centered logo/title.
 - **Quota fallback UX**: On quota/rate-limit style failures, extension attempts a context snapshot and guides users to switch local model + run `/grasp`.
 
@@ -27,6 +45,11 @@ All notable changes to the IsoCode VS Code extension are documented here. The pr
 - **ACP concurrency stability**: `session/prompt` now responds deterministically per request (including concurrent sessions) and emits proper JSON-RPC results/errors.
 - **Cancel behavior under concurrency**: `stop-agent` now aborts in-flight LLM calls for the target session; reduced hangs where one cancelled session could delay/impact another.
 - **Agent run bounding for simple tasks**: Fast-path runs now use an internal effective step cap to reduce long loops and improve time-to-final on simple prompts.
+- **Agent loop reliability**:
+  - Added robust failure detection for empty model output, invalid/unknown tool calls, and malformed action payloads.
+  - Added output-level recovery loop with modified prompt nudges and max retries = 3.
+  - Added structured logging of reasoning traces and failure causes.
+  - Added overlapping-run guards and extra stop checks during retries/tool execution to reduce race conditions.
 - **Security hardening (critical pass)**:
   - Added optional bearer-token auth (`ISOCODE_AUTH_TOKEN`) for sensitive server endpoints.
   - Replaced permissive CORS wildcard with a localhost/configurable allowlist.
@@ -43,11 +66,11 @@ Run from repo root:
 # 1) Install root deps
 npm install
 
-# 2) Start server (Terminal A)
+# 2) Start server (Terminal A) — skip if testing embedded-only extension flow
 npm start
 
-# 3) Health check
-node -e "const axios=require('axios');axios.get('http://localhost:3000/health').then(r=>console.log(r.data)).catch(e=>console.error(e.message))"
+# 3) Health check (expect JSON with ok, provider, error?, setupHints)
+node -e "const axios=require('axios');axios.get('http://localhost:3000/health').then(r=>console.log(JSON.stringify(r.data,null,2))).catch(e=>console.error(e.message))"
 
 # 4) Run ACP adapter (Terminal B, optional for multi-IDE/ACP tests)
 npm run acp-adapter
@@ -68,6 +91,11 @@ npm run compile
 npm audit --json
 # then open extension/ in VS Code and press F5
 ```
+
+Quick checks after `npm run compile` in `extension/`:
+
+- Bundled server files exist: `extension/server/index.js` (and other copied `*.js` from repo `server/`).
+- With server on a chosen port, e.g. `PORT=30199 npm start` from repo root, `GET http://127.0.0.1:30199/health` should return `setupHints` alongside `ok` / `provider` / `error`.
 
 ---
 
@@ -160,5 +188,6 @@ npm audit --json
 [0.0.8]: https://github.com/rushi32/IsoCode/releases/tag/v0.0.8
 [0.0.7]: https://github.com/rushi32/IsoCode/releases/tag/v0.0.7
 [1.0.0]: https://github.com/rushi32/IsoCode/releases/tag/v1.0.0
+[1.0.2]: https://github.com/rushi32/IsoCode/releases/tag/v1.0.2
 [1.0.1]: https://github.com/rushi32/IsoCode/releases/tag/v1.0.1
 [0.0.9]: https://github.com/rushi32/IsoCode/releases/tag/v0.0.9

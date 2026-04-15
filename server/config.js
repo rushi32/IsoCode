@@ -74,7 +74,11 @@ module.exports = {
     LLM_API_KEY: userConfig.LLM_API_KEY || getDefaultApiKey(LLM_PROVIDER),
     LLM_NATIVE_BASE: getNativeBase(LLM_API_BASE),
 
-    PORT: process.env.PORT || userConfig.PORT || 3000,
+    PORT: (() => {
+        const raw = process.env.PORT ?? userConfig.PORT ?? 3000;
+        const n = parseInt(String(raw), 10);
+        return Number.isFinite(n) ? n : 3000;
+    })(),
     ISOCODE_AUTH_TOKEN: process.env.ISOCODE_AUTH_TOKEN || userConfig.ISOCODE_AUTH_TOKEN || '',
     CORS_ALLOW_ORIGINS: (() => {
         const raw = process.env.CORS_ALLOW_ORIGINS || userConfig.CORS_ALLOW_ORIGINS || '';
@@ -99,6 +103,13 @@ module.exports = {
     SWARM_VISION_MODEL: process.env.SWARM_VISION_MODEL || userConfig.SWARM_VISION_MODEL || null,
     TEMPERATURE: process.env.TEMPERATURE || userConfig.TEMPERATURE || 0.7,
     SYSTEM_PROMPT_PATH: process.env.SYSTEM_PROMPT_PATH || userConfig.SYSTEM_PROMPT_PATH || null,
+
+    /** When false, skip SQLite embeddings index (keyword-only codebase context). */
+    SEMANTIC_INDEX_ENABLED: process.env.SEMANTIC_INDEX_ENABLED === '0'
+        ? false
+        : (userConfig.SEMANTIC_INDEX_ENABLED !== false),
+    /** Embedding model id (Ollama default: nomic-embed-text-v2-moe; OpenAI-compat: model name for /v1/embeddings). */
+    EMBEDDING_MODEL: process.env.EMBEDDING_MODEL || userConfig.EMBEDDING_MODEL || null,
 
     detectProvider,
     getNativeBase

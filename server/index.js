@@ -7,13 +7,22 @@ const bodyParser = require('body-parser');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const http = require('http');
 
 const { runAgent, compactSession, switchModel, activeAgents } = require('./agent');
 const { callLLM, streamChat, listModels, healthCheck } = require('./llm');
+const {
+    detectOllamaCli,
+    getOllamaInstallGuide,
+    pullOllamaModel,
+    RECOMMENDED_CHAT_MODEL
+} = require('./onboarding');
 const { PORT, LLM_API_BASE, LLM_API_KEY, LLM_PROVIDER, LLM_MODEL_ID, LLM_NATIVE_BASE, ISOCODE_AUTH_TOKEN, CORS_ALLOW_ORIGINS } = require('./config');
 const { listConversations, loadConversation, deleteConversation } = require('./store');
 const { estimateMessagesTokens } = require('./context-manager');
 const { getIndex, buildProjectMap } = require('./codebase');
+const semanticIndex = require('./semantic-index');
+const { ensureEmbeddingModelReady, getLastEnsureStatus } = require('./embedding-setup');
 
 const app = express();
 
@@ -115,6 +124,9 @@ app.get('/', (_req, res) => {
   <ul>
     <li><code>GET /health</code> — health check (LLM connectivity)</li>
     <li><code>GET /models</code> — list available models</li>
+    <li><code>GET /onboarding/status</code> — Ollama CLI detection, models, install hints</li>
+    <li><code>POST /onboarding/ollama/pull</code> — run <code>ollama pull</code> for a model</li>
+    <li><code>POST /onboarding/test-sample</code> — verify LLM with a tiny prompt</li>
     <li><code>POST /chat</code> — chat (streaming SSE) or agent mode</li>
     <li><code>GET /codebase</code> — view project index</li>
     <li><code>POST /codebase/reindex</code> — refresh file index</li>
@@ -139,9 +151,34 @@ app.get('/', (_req, res) => {
 /* HEALTH CHECK                                                        */
 /* ------------------------------------------------------------------ */
 
+function getSetupHints(provider) {
+    const p = String(provider || 'ollama').toLowerCase();
+    if (p === 'ollama') {
+        return {
+            kind: 'ollama',
+            installUrl: 'https://ollama.com/download',
+            libraryUrl: 'https://ollama.com/library',
+            pullExample: 'ollama pull qwen2.5-coder:7b',
+            caption: 'Install Ollama, then pull a model (see library). The app uses your configured API base (default http://localhost:11434/v1).'
+        };
+    }
+    if (p === 'lmstudio' || p === 'lm-studio') {
+        return {
+            kind: 'lmstudio',
+            installUrl: 'https://lmstudio.ai/',
+            caption: 'Install LM Studio, load a model, and start the local server (default port 1234). Set LLM API base to http://localhost:1234/v1 in IsoCode settings.'
+        };
+    }
+    return {
+        kind: 'remote',
+        caption: 'Configure LLM API base and optional API key in IsoCode settings (gear icon).'
+    };
+}
+
 app.get('/health', async (_req, res) => {
     const result = await healthCheck();
-    res.json(result);
+    const setupHints = getSetupHints(result.provider);
+    res.json({ ...result, setupHints });
 });
 
 /* ------------------------------------------------------------------ */
@@ -450,7 +487,39 @@ app.post('/codebase/reindex', requireAuth, async (req, res) => {
     const workspaceRoot = resolveWorkspaceRoot(req.body?.root);
     try {
         const index = await getIndex(workspaceRoot);
-        res.json({ ok: true, fileCount: index.fileCount });
+        try {
+            semanticIndex.startWatcher(workspaceRoot);
+            setImmediate(() => {
+                semanticIndex.fullReindex(workspaceRoot).then((r) => {
+                    console.log('[Server] Semantic reindex finished:', r);
+                }).catch((err) => {
+                    console.error('[Server] Semantic reindex failed:', err.message || err);
+                });
+            });
+        } catch (e) {
+            console.warn('[Server] Semantic index:', e.message || e);
+        }
+        res.json({ ok: true, fileCount: index.fileCount, semanticReindex: 'scheduled' });
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+
+app.get('/codebase/semantic-status', requireAuth, (req, res) => {
+    try {
+        const workspaceRoot = resolveWorkspaceRoot(req.query.root);
+        res.json(semanticIndex.getStatus(workspaceRoot));
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+
+app.post('/codebase/semantic-reindex', requireAuth, async (req, res) => {
+    const workspaceRoot = resolveWorkspaceRoot(req.body?.root);
+    try {
+        semanticIndex.startWatcher(workspaceRoot);
+        const result = await semanticIndex.fullReindex(workspaceRoot);
+        res.json({ ok: true, ...result });
     } catch (e) {
         res.status(500).json({ error: e.message });
     }
@@ -485,33 +554,202 @@ app.get('/models', async (_req, res) => {
 });
 
 /* ------------------------------------------------------------------ */
+/* ONBOARDING (Ollama setup, pull, smoke test)                         */
+/* ------------------------------------------------------------------ */
+
+app.get('/onboarding/status', async (_req, res) => {
+    try {
+        const [ollamaCli, health, installGuide, embedding] = await Promise.all([
+            detectOllamaCli(),
+            healthCheck(),
+            Promise.resolve(getOllamaInstallGuide(process.platform)),
+            ensureEmbeddingModelReady().catch((e) => ({ ok: false, message: e.message || String(e) }))
+        ]);
+        let models = [];
+        try {
+            models = await listModels();
+        } catch (e) {
+            console.warn('[Server] GET /onboarding/status listModels:', e.message || e);
+        }
+        res.json({
+            platform: process.platform,
+            provider: LLM_PROVIDER,
+            ollamaCli,
+            health,
+            embedding,
+            embeddingLastStatus: getLastEnsureStatus(),
+            models,
+            recommendedModel: RECOMMENDED_CHAT_MODEL,
+            installGuide,
+            setupHints: getSetupHints(LLM_PROVIDER)
+        });
+    } catch (e) {
+        res.status(500).json({ error: e.message || String(e) });
+    }
+});
+
+app.post('/onboarding/ollama/pull', async (req, res) => {
+    const model = (req.body && req.body.model) ? String(req.body.model).trim() : RECOMMENDED_CHAT_MODEL;
+    try {
+        const result = await pullOllamaModel(model);
+        res.json(result);
+    } catch (e) {
+        res.status(500).json({ ok: false, error: e.message || String(e) });
+    }
+});
+
+app.post('/onboarding/test-sample', async (req, res) => {
+    const model = req.body && req.body.model ? String(req.body.model).trim() : '';
+    const samplePrompt = 'Reply with exactly one word: pong';
+    try {
+        const reply = await callLLM({
+            model: model || LLM_MODEL_ID,
+            messages: [{ role: 'user', content: samplePrompt }],
+            options: { max_tokens: 48, temperature: 0, timeout: 120000 }
+        });
+        const text = typeof reply === 'string' ? reply : JSON.stringify(reply);
+        res.json({ ok: true, reply: text.trim().slice(0, 500), prompt: samplePrompt });
+    } catch (e) {
+        res.json({ ok: false, error: e.message || String(e), prompt: samplePrompt });
+    }
+});
+
+/* ------------------------------------------------------------------ */
 /* START                                                               */
 /* ------------------------------------------------------------------ */
 
-app.listen(PORT, () => {
+/**
+ * Bind HTTP server with optional port retry (EADDRINUSE).
+ * When ISOCODE_EMBEDDED=1, prints `ISOCODE_LISTENING <port>` for the VS Code parent process.
+ */
+async function startHttpServer(options = {}) {
+    const host = options.host || '127.0.0.1';
+    const cfgPort = PORT;
+    const fromEnv = process.env.PORT;
+    const parsedEnv = fromEnv !== undefined && fromEnv !== '' ? parseInt(fromEnv, 10) : NaN;
+    const preferredPort = Number.isFinite(parsedEnv) ? parsedEnv : (options.preferredPort ?? cfgPort ?? 3000);
+    const maxAttempts = preferredPort === 0 ? 1 : (options.maxPortAttempts ?? 30);
+
+    let lastErr;
+    for (let i = 0; i < maxAttempts; i++) {
+        const tryPort = preferredPort === 0 ? 0 : preferredPort + i;
+        try {
+            const server = await new Promise((resolve, reject) => {
+                const srv = http.createServer(app);
+                srv.once('error', reject);
+                srv.listen(tryPort, host, () => {
+                    srv.removeListener('error', reject);
+                    resolve(srv);
+                });
+            });
+            const addr = server.address();
+            const actualPort = typeof addr === 'object' && addr ? addr.port : tryPort;
+
+            if (process.env.ISOCODE_EMBEDDED === '1') {
+                console.log(`ISOCODE_LISTENING ${actualPort}`);
+            }
+
+            const shutdown = () => {
+                try {
+                    server.close(() => process.exit(0));
+                } catch {
+                    process.exit(0);
+                }
+            };
+            process.once('SIGTERM', shutdown);
+            process.once('SIGINT', shutdown);
+
+            return { server, port: actualPort };
+        } catch (err) {
+            lastErr = err;
+            if (err && err.code === 'EADDRINUSE' && preferredPort !== 0) {
+                continue;
+            }
+            throw err;
+        }
+    }
+    throw lastErr || new Error(`Could not bind HTTP server after ${maxAttempts} attempts`);
+}
+
+function printStartupBanner(actualPort) {
     console.log('');
     console.log('  ╔══════════════════════════════════════════════╗');
     console.log('  ║       IsoCode Agent Server                   ║');
     console.log('  ╠══════════════════════════════════════════════╣');
-    console.log(`  ║  URL:      http://localhost:${PORT}              ║`);
+    console.log(`  ║  URL:      http://localhost:${String(actualPort).padEnd(26)}║`);
     console.log(`  ║  Provider: ${String(LLM_PROVIDER).padEnd(33)}║`);
     console.log(`  ║  API Base: ${String(LLM_API_BASE).slice(0, 33).padEnd(33)}║`);
     console.log(`  ║  Model:    ${String(LLM_MODEL_ID).slice(0, 33).padEnd(33)}║`);
     console.log('  ╚══════════════════════════════════════════════╝');
     console.log('');
+}
 
-    // Run a quick health check on startup
-    healthCheck().then(result => {
-        if (result.ok) {
-            console.log(`  ✓ ${LLM_PROVIDER} server is reachable`);
-        } else {
-            console.warn(`  ✗ ${LLM_PROVIDER} server is NOT reachable: ${result.error}`);
-            if (LLM_PROVIDER === 'ollama') {
-                console.warn('    → Run "ollama serve" and pull a model: "ollama pull qwen2.5-coder:7b"');
-            } else if (LLM_PROVIDER === 'lmstudio') {
-                console.warn('    → Start LM Studio and load a model');
+function startEmbeddingEnsureRetries() {
+    if (process.env.SEMANTIC_INDEX_ENABLED === '0') return;
+    let attempts = 0;
+    const maxAttempts = 20; // ~10 minutes at 30s intervals
+    const intervalMs = 30_000;
+    const timer = setInterval(async () => {
+        attempts++;
+        try {
+            const r = await ensureEmbeddingModelReady();
+            if (r && r.ok) {
+                console.log('[Server] Embedding model ready' + (r.message ? `: ${r.message}` : ''));
+                clearInterval(timer);
+                return;
+            }
+            if (attempts >= maxAttempts) {
+                console.warn('[Server] Embedding auto-ensure retries exhausted. Last status:', r && (r.message || r.hint || 'unknown'));
+                clearInterval(timer);
+            }
+        } catch (e) {
+            if (attempts >= maxAttempts) {
+                console.warn('[Server] Embedding auto-ensure retries failed:', e.message || e);
+                clearInterval(timer);
             }
         }
-        console.log('');
-    });
-});
+    }, intervalMs);
+}
+
+if (require.main === module) {
+    startHttpServer({})
+        .then(({ port }) => {
+            printStartupBanner(port);
+            setImmediate(() => {
+                try {
+                    if (process.env.SEMANTIC_INDEX_ENABLED === '0') return;
+                    const si = require('./semantic-index');
+                    if (!si.isSemanticEnabled()) return;
+                    ensureEmbeddingModelReady()
+                        .then((r) => {
+                            if (r.pulled) console.log('[Server] ' + (r.message || 'Embedding model pulled'));
+                            else if (r.ok && r.message && !r.cached) console.log('[Server] ' + r.message);
+                            else if (!r.ok) console.warn('[Server] Embedding ensure:', r.message || r.hint || 'not ready');
+                        })
+                        .catch((e) => console.warn('[Server] Embedding setup:', e.message || e));
+                    startEmbeddingEnsureRetries();
+                } catch (e) {
+                    console.warn('[Server] Embedding setup:', e.message || e);
+                }
+            });
+            return healthCheck().then(result => {
+                if (result.ok) {
+                    console.log(`  ✓ ${LLM_PROVIDER} server is reachable`);
+                } else {
+                    console.warn(`  ✗ ${LLM_PROVIDER} server is NOT reachable: ${result.error}`);
+                    if (LLM_PROVIDER === 'ollama') {
+                        console.warn('    → Run "ollama serve" and pull a model: "ollama pull qwen2.5-coder:7b"');
+                    } else if (LLM_PROVIDER === 'lmstudio') {
+                        console.warn('    → Start LM Studio and load a model');
+                    }
+                }
+                console.log('');
+            });
+        })
+        .catch((err) => {
+            console.error('[Server] Failed to start:', err.message || err);
+            process.exit(1);
+        });
+}
+
+module.exports = { app, startHttpServer };

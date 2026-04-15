@@ -523,11 +523,11 @@ body {
 
 .controls {
     display: flex;
-    justify-content: space-between;
+    justify-content: flex-start;
     align-items: center;
     margin-bottom: 8px;
-    flex-wrap: nowrap;
-    gap: 10px;
+    flex-wrap: wrap;
+    gap: 8px;
 }
 
 .left-controls {
@@ -535,15 +535,18 @@ body {
     align-items: center;
     gap: 8px;
     flex-wrap: nowrap;
-    flex: 1;
+    flex: 0 0 auto;
     min-width: 0;
 }
 
 .right-controls {
     display: flex;
     align-items: center;
-    gap: 4px;
-    flex-shrink: 0;
+    gap: 6px;
+    flex: 1 1 auto;
+    min-width: 0;
+    margin-left: auto;
+    justify-content: flex-end;
 }
 
 /* 3-way mode switch: Chat / Agent / Agent+ */
@@ -564,8 +567,8 @@ body {
     background: transparent;
     color: var(--text-secondary);
     border-radius: 999px;
-    padding: 5px 10px;
-    font-size: 0.75rem;
+    padding: 4px 9px;
+    font-size: 0.72rem;
     font-weight: 600;
     letter-spacing: 0.01em;
     cursor: pointer;
@@ -724,10 +727,39 @@ textarea:focus-visible {
     background-position: right 6px center;
     background-size: 12px;
     padding-right: 24px;
-    max-width: 180px;
+    max-width: 165px;
     min-width: 0;
     flex-shrink: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
     transition: border-color 120ms ease, box-shadow 120ms ease, background-color 120ms ease;
+}
+
+@media (max-width: 420px) {
+  .controls {
+    gap: 6px;
+  }
+  .left-controls {
+    width: 100%;
+  }
+  .right-controls {
+    width: 100%;
+    justify-content: flex-start;
+    margin-left: 0;
+  }
+  .mode-pill {
+    padding: 4px 8px;
+    font-size: 0.7rem;
+  }
+  .mini-select {
+    max-width: 132px;
+    font-size: 0.72rem;
+  }
+  .md-icon-button {
+    width: 30px;
+    height: 30px;
+  }
 }
 
 .mini-select:hover {
@@ -760,6 +792,11 @@ textarea:focus-visible {
   border-bottom: 1px solid rgba(255,255,255,0.06);
 }
 
+.diff-header.compact {
+  font-size: 0.72rem;
+  padding: 4px 8px;
+}
+
 .diff-container {
   font-family: var(--vscode-editor-font-family, monospace);
   font-size: 12px;
@@ -769,6 +806,52 @@ textarea:focus-visible {
   max-height: 350px;
   overflow: auto;
   line-height: 1.5;
+}
+
+.diff-meta-box {
+  margin: 8px 0 10px 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  font-size: 0.78rem;
+  line-height: 1.45;
+}
+
+.diff-risk {
+  margin-bottom: 6px;
+}
+
+.diff-risk.risk-low {
+  color: #7ee787;
+}
+
+.diff-risk.risk-medium {
+  color: #f2cc60;
+}
+
+.diff-risk.risk-high {
+  color: #ffa198;
+}
+
+.diff-impact {
+  margin-bottom: 6px;
+  color: var(--text-secondary);
+}
+
+.diff-expl-title {
+  margin: 4px 0 4px 0;
+  color: var(--text-primary);
+}
+
+.diff-expl-list {
+  margin: 0;
+  padding-left: 16px;
+}
+
+.diff-expl-list li {
+  margin-bottom: 4px;
+  color: var(--text-secondary);
 }
 
 .diff-line {
@@ -793,6 +876,24 @@ textarea:focus-visible {
 .diff-line.ctx {
   color: #8b949e;
   border-left: 3px solid transparent;
+}
+
+.diff-line.meta {
+  color: #9fb3c8;
+  background: rgba(79, 195, 247, 0.06);
+  border-left: 3px solid rgba(79, 195, 247, 0.28);
+}
+
+.diff-line.hunk {
+  color: #d2a8ff;
+  background: rgba(210, 168, 255, 0.1);
+  border-left: 3px solid rgba(210, 168, 255, 0.4);
+}
+
+.diff-nochange-hint {
+  margin-top: 8px;
+  font-size: 0.74rem;
+  color: #f2cc60;
 }
 
 .diff-actions {
@@ -820,34 +921,53 @@ textarea:focus-visible {
   transform: translateY(0);
 }
 
-.diff-actions button:first-child {
+.diff-actions .diff-btn-apply {
   background: rgba(46, 160, 67, 0.2);
   color: #7ee787;
   border: 1px solid rgba(46, 160, 67, 0.3);
 }
 
-.diff-actions button:first-child:hover {
+.diff-actions .diff-btn-apply:hover {
   background: rgba(46, 160, 67, 0.35);
 }
 
-.diff-actions button:nth-child(2) {
+.diff-actions .diff-btn-reject {
   background: rgba(248, 81, 73, 0.15);
   color: #ffa198;
   border: 1px solid rgba(248, 81, 73, 0.25);
 }
 
-.diff-actions button:nth-child(2):hover {
+.diff-actions .diff-btn-reject:hover {
   background: rgba(248, 81, 73, 0.3);
 }
 
-.diff-actions button:nth-child(3) {
+.diff-actions .diff-btn-apply-all {
   background: rgba(79, 195, 247, 0.12);
   color: #4fc3f7;
   border: 1px solid rgba(79, 195, 247, 0.2);
 }
 
-.diff-actions button:nth-child(3):hover {
+.diff-actions .diff-btn-apply-all:hover {
   background: rgba(79, 195, 247, 0.25);
+}
+
+.diff-actions .diff-btn-view {
+  background: rgba(210, 168, 255, 0.12);
+  color: #d2a8ff;
+  border: 1px solid rgba(210, 168, 255, 0.25);
+}
+
+.diff-actions .diff-btn-view:hover {
+  background: rgba(210, 168, 255, 0.24);
+}
+
+.diff-decision-status {
+  font-size: 0.75rem;
+  color: var(--text-secondary);
+}
+
+.diff-meta-box {
+  font-size: 0.74rem;
 }
 
 /* Chat mode "Apply to file" button for code blocks */
@@ -1185,4 +1305,180 @@ textarea:focus-visible {
 .git-status-badge.dirty {
   background: rgba(248, 81, 73, 0.12);
   color: #f85149;
+}
+
+/* ================================================================
+   FIRST-RUN ONBOARDING
+   ================================================================ */
+
+.onboarding-welcome {
+  flex-shrink: 0;
+  margin-bottom: 8px;
+}
+
+.onboarding-card {
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-lg);
+  padding: 16px 18px;
+  background: color-mix(in srgb, var(--vscode-editor-background) 92%, var(--vscode-sideBar-background) 8%);
+  max-width: 100%;
+}
+
+.onboarding-title {
+  margin: 0 0 8px 0;
+  font-size: 1.05rem;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  color: var(--text-primary);
+}
+
+.onboarding-lead {
+  margin: 0 0 12px 0;
+  font-size: 0.82rem;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.onboarding-status {
+  font-size: 0.8rem;
+  padding: 8px 10px;
+  border-radius: var(--radius-md);
+  margin-bottom: 12px;
+  line-height: 1.4;
+}
+
+.onboarding-status-pending {
+  background: color-mix(in srgb, var(--vscode-input-background) 90%, transparent);
+  border: 1px solid var(--border-color);
+  color: var(--text-secondary);
+}
+
+.onboarding-status-ok {
+  background: color-mix(in srgb, var(--vscode-testing-iconPassed, #73c991) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--vscode-testing-iconPassed, #73c991) 35%, transparent);
+  color: var(--text-primary);
+}
+
+.onboarding-status-err {
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--danger) 28%, transparent);
+  color: var(--text-primary);
+}
+
+.onboarding-steps {
+  margin: 0 0 12px 1rem;
+  padding: 0;
+  font-size: 0.8rem;
+  line-height: 1.5;
+  color: var(--text-primary);
+}
+
+.onboarding-steps li {
+  margin-bottom: 10px;
+}
+
+.onboarding-steps strong {
+  font-weight: 650;
+}
+
+.onboarding-sub {
+  display: block;
+  margin-top: 4px;
+  font-size: 0.78rem;
+  color: var(--text-secondary);
+  font-weight: 400;
+}
+
+.onboarding-sub code {
+  font-size: 0.76rem;
+}
+
+.onboarding-caption {
+  font-size: 0.78rem;
+  color: var(--text-secondary);
+  margin: 0 0 12px 0;
+  line-height: 1.45;
+}
+
+.onboarding-link-btn {
+  display: inline;
+  padding: 0;
+  margin: 0 2px;
+  border: none;
+  background: none;
+  color: var(--vscode-textLink-foreground, var(--accent));
+  font: inherit;
+  font-size: 0.8rem;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.onboarding-link-btn:hover {
+  color: var(--vscode-textLink-activeForeground, var(--accent));
+}
+
+.onboarding-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.onboarding-actions .md-button-filled,
+.onboarding-actions .md-button-outlined {
+  font-size: 0.78rem;
+  padding: 6px 12px;
+}
+
+.onboarding-meta {
+  font-size: 0.78rem;
+  color: var(--text-secondary);
+  margin: -4px 0 10px 0;
+  line-height: 1.45;
+}
+
+.onboarding-install-guide {
+  font-size: 0.78rem;
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-color);
+  background: color-mix(in srgb, var(--vscode-editor-background) 88%, var(--vscode-sideBar-background) 12%);
+}
+
+.onboarding-install-guide.hidden {
+  display: none;
+}
+
+.onboarding-install-title {
+  margin: 0 0 8px 0;
+  color: var(--text-primary);
+}
+
+.onboarding-install-steps {
+  margin: 0 0 0 1.1rem;
+  padding: 0;
+  line-height: 1.5;
+  color: var(--text-primary);
+}
+
+.onboarding-install-steps li {
+  margin-bottom: 6px;
+}
+
+.onboarding-models-hint {
+  font-size: 0.78rem;
+  line-height: 1.45;
+  margin-bottom: 12px;
+  color: var(--text-secondary);
+}
+
+.onboarding-models-hint code {
+  font-size: 0.76rem;
+}
+
+.onboarding-models-ok strong {
+  color: var(--text-primary);
+  font-weight: 650;
 }

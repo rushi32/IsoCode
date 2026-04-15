@@ -304,7 +304,7 @@ const TOOL_DEFINITIONS = [
     },
     {
         name: 'codebase_search',
-        description: 'Semantic-style search across the codebase. Finds files by name, content patterns, and directory structure. More powerful than search_files for broad exploration.',
+        description: 'Search the codebase using local embeddings (SQLite + chunk index) plus keyword/path scoring and grep. Returns semanticChunks (best cosine matches), relevantFiles, and grepMatches.',
         parameters: {
             type: 'object',
             properties: {
@@ -1187,6 +1187,14 @@ async function runTool(tool, args = {}, ctx = {}) {
                     const index = await getIndex(WORKSPACE_ROOT);
                     const relevant = findRelevantFiles(query, index, max);
 
+                    let semanticChunks = [];
+                    try {
+                        const { semanticSearch, isSemanticEnabled } = require('./semantic-index');
+                        if (isSemanticEnabled()) {
+                            semanticChunks = await semanticSearch(WORKSPACE_ROOT, query, Math.min(16, max + 8));
+                        }
+                    } catch { /* optional */ }
+
                     // Also do a quick grep for the most important terms
                     const terms = query.split(/\s+/).filter(t => t.length > 3).slice(0, 3);
                     const grepResults = [];
@@ -1205,6 +1213,14 @@ async function runTool(tool, args = {}, ctx = {}) {
 
                     return {
                         query,
+                        semanticChunks: semanticChunks.map((s) => ({
+                            path: s.path,
+                            score: s.score,
+                            symbol: s.symbol,
+                            kind: s.kind,
+                            startLine: s.startLine,
+                            preview: (s.preview || '').slice(0, 400)
+                        })),
                         relevantFiles: relevant.map(f => ({ path: f.path, score: f.score, ext: f.ext })),
                         grepMatches: grepResults,
                         totalIndexedFiles: index.fileCount

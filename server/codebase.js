@@ -203,30 +203,52 @@ function buildProjectMap(index) {
  * Used to auto-inject context before the agent runs.
  */
 async function gatherAutoContext(query, workspaceRoot, maxChars = 6000) {
+    const root = workspaceRoot || process.cwd();
+    const parts = [];
+    let totalChars = 0;
+    const semanticPaths = new Set();
+
+    // 1) Semantic chunks (embeddings + SQLite)
+    try {
+        const { semanticSearch, isSemanticEnabled } = require('./semantic-index');
+        if (isSemanticEnabled() && query && query.trim()) {
+            const sem = await semanticSearch(root, query, 8);
+            for (const hit of sem) {
+                semanticPaths.add(hit.path);
+                if (totalChars >= maxChars) break;
+                if ((hit.score || 0) < 0.12) continue;
+                const block =
+                    `Semantic match (${(hit.kind || 'chunk')}: ${hit.symbol}, score ${Number(hit.score || 0).toFixed(3)})\n` +
+                    `File: ${hit.path}:${hit.startLine || 1}\n\`\`\`\n${(hit.preview || '').slice(0, 1800)}\n\`\`\``;
+                if (totalChars + block.length > maxChars) break;
+                parts.push(block);
+                totalChars += block.length;
+            }
+        }
+    } catch (e) {
+        console.warn('[codebase] semantic context skipped:', e.message || e);
+    }
+
+    // 2) Keyword / path relevance (fills remaining budget)
     const index = await getIndex(workspaceRoot);
     const relevant = findRelevantFiles(query, index);
 
-    if (relevant.length === 0) return '';
-
-    const parts = [];
-    let totalChars = 0;
-    const root = workspaceRoot || process.cwd();
-
     for (const f of relevant) {
         if (totalChars >= maxChars) break;
+        if (semanticPaths.has(f.path)) continue;
         try {
             const content = await fsp.readFile(path.join(root, f.path), 'utf8');
             const budget = Math.min(1500, maxChars - totalChars);
             const trimmed = content.length > budget
                 ? content.slice(0, budget) + '\n...[truncated]'
                 : content;
-            parts.push(`File: ${f.path} (relevance: ${f.score})\n\`\`\`\n${trimmed}\n\`\`\``);
+            parts.push(`File: ${f.path} (keyword relevance: ${f.score})\n\`\`\`\n${trimmed}\n\`\`\``);
             totalChars += trimmed.length;
         } catch { }
     }
 
     return parts.length > 0
-        ? `\n\nAuto-gathered context (${parts.length} relevant files):\n${parts.join('\n\n')}`
+        ? `\n\nAuto-gathered context (${parts.length} snippets):\n${parts.join('\n\n')}`
         : '';
 }
 
@@ -236,5 +258,5 @@ module.exports = {
     invalidateIndex,
     findRelevantFiles,
     buildProjectMap,
-    gatherAutoContext
+    gatherAutoContext,
 };

@@ -1,11 +1,13 @@
 import * as vscode from 'vscode';
 import { SidebarProvider } from './SidebarProvider';
 import { registerApplyDiffCommand } from './commands/applyDiff';
+import { EmbeddedServerManager } from './embeddedServer';
 
 export function activate(context: vscode.ExtensionContext) {
     console.log('IsoCode Local is now active!');
 
-    const sidebarProvider = new SidebarProvider(context.extensionUri, context);
+    const embeddedServer = new EmbeddedServerManager(context);
+    const sidebarProvider = new SidebarProvider(context.extensionUri, context, embeddedServer);
     context.subscriptions.push(sidebarProvider);
     context.subscriptions.push(
         vscode.window.registerWebviewViewProvider(
@@ -36,4 +38,6 @@ export function activate(context: vscode.ExtensionContext) {
     registerApplyDiffCommand(context);
 }
 
-export function deactivate() {}
+export function deactivate() {
+    /* EmbeddedServerManager is disposed via context.subscriptions */
+}

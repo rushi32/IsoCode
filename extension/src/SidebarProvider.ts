@@ -5,6 +5,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
 import { applyUnifiedDiff } from './utils/applyUnifiedDiff';
+import { EmbeddedServerManager } from './embeddedServer';
 
 
 export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Disposable {
@@ -16,7 +17,11 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
     private readonly secretApiKeyName = 'isocode.llmApiKey';
     _view?: vscode.WebviewView;
 
-    constructor(private readonly _extensionUri: vscode.Uri, private readonly _extensionContext: vscode.ExtensionContext) {
+    constructor(
+        private readonly _extensionUri: vscode.Uri,
+        private readonly _extensionContext: vscode.ExtensionContext,
+        private readonly _embedded: EmbeddedServerManager
+    ) {
         this.output = vscode.window.createOutputChannel('IsoCode');
     }
 
@@ -44,17 +49,15 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
         return text;
     }
 
-    /** Get the agent server URL from configuration. */
-    private getServerUrl(): string {
-        const a = vscode.workspace.getConfiguration('isocode').get<string>('serverUrl');
-        const b = vscode.workspace.getConfiguration('isocode-local').get<string>('serverUrl');
-        return (a || b || 'http://localhost:3000').replace(/\/$/, '');
+    /** Embedded server (default) or external URL from settings. */
+    private async resolveServerUrl(): Promise<string> {
+        return this._embedded.getServerBaseUrl();
     }
 
     /** Fetch model list from server. Supports Ollama, LM Studio, and OpenAI backends. */
     private async fetchModels(): Promise<Array<{ id: string; displayName: string }>> {
         try {
-            const serverUrl = this.getServerUrl();
+            const serverUrl = await this.resolveServerUrl();
             const response = await axios.get(`${serverUrl}/models`, { timeout: 15000 });
             const raw = response.data?.models;
             const provider = response.data?.provider || 'unknown';
@@ -70,7 +73,9 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
         } catch (e: any) {
             this.output.appendLine(`IsoCode: fetch models failed - ${e?.message || String(e)}`);
             if (e?.code === 'ECONNREFUSED') {
-                this.output.appendLine('IsoCode: Agent server is not running. Start it with: npm start (from project root)');
+                this.output.appendLine(
+                    'IsoCode: Cannot reach the agent server. If you disabled the embedded server, run npm start from the repo root or fix isocode.serverUrl.'
+                );
             }
             return [];
         }
@@ -79,11 +84,22 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
     /** Check if the agent server and LLM backend are healthy. */
     private async checkHealth(): Promise<{ ok: boolean; provider?: string; error?: string }> {
         try {
-            const serverUrl = this.getServerUrl();
+            const serverUrl = await this.resolveServerUrl();
             const response = await axios.get(`${serverUrl}/health`, { timeout: 8000 });
             return response.data || { ok: false };
         } catch (e: any) {
             return { ok: false, error: e?.code === 'ECONNREFUSED' ? 'Agent server not running' : e?.message };
+        }
+    }
+
+    /** Ollama CLI detection, install guide, and model list for onboarding. */
+    private async fetchOnboardingStatus(): Promise<Record<string, unknown>> {
+        try {
+            const serverUrl = await this.resolveServerUrl();
+            const response = await axios.get(`${serverUrl}/onboarding/status`, { timeout: 15000 });
+            return response.data || {};
+        } catch (e: any) {
+            return { fetchError: e?.code === 'ECONNREFUSED' ? 'Agent server not running' : e?.message || String(e) };
         }
     }
 
@@ -102,12 +118,26 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
         // Same as extension_old: set full HTML once (no loading, no replace). Models come via get-models.
         webviewView.webview.html = this._getHtmlForWebview(webviewView.webview, []);
 
+        const pushOnboardingInfo = () => {
+            const cfg = vscode.workspace.getConfiguration('isocode');
+            const cfgLocal = vscode.workspace.getConfiguration('isocode-local');
+            const useEmbedded =
+                cfg.get<boolean>('useEmbeddedServer') !== false && cfgLocal.get<boolean>('useEmbeddedServer') !== false;
+            webviewView.webview.postMessage({
+                type: 'onboarding-info',
+                value: { useEmbeddedServer: useEmbedded },
+            });
+        };
+
         const fetchAndPushModels = async () => {
+            pushOnboardingInfo();
             const list = await this.fetchModels();
             webviewView.webview.postMessage({ type: 'models', value: list });
             // Also check health and inform the UI
             const health = await this.checkHealth();
             webviewView.webview.postMessage({ type: 'health', value: health });
+            const onboardingStatus = await this.fetchOnboardingStatus();
+            webviewView.webview.postMessage({ type: 'onboarding-status', value: onboardingStatus });
         };
 
         const postDocumentAsContext = (doc: vscode.TextDocument) => {
@@ -186,7 +216,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
                 case "stop-agent": {
                     const sid = (data as any).sessionId || 'default';
                     try {
-                        const serverUrl = this.getServerUrl();
+                        const serverUrl = await this.resolveServerUrl();
                         await axios.post(`${serverUrl}/stop-agent`, { sessionId: sid }, { timeout: 5000 });
                         this.output.appendLine(`IsoCode: stop requested for session ${sid}`);
                     } catch (e: any) {
@@ -199,7 +229,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
                         webviewView.webview.postMessage({ type: 'addResponse', value: '❌ No message to send.' });
                         return;
                     }
-                    const serverUrl = this.getServerUrl();
+                    const serverUrl = await this.resolveServerUrl();
                     const endpoint = serverUrl + '/chat';
                     // Track the model and mode for agent resume
                     if (data.model) { this.lastUsedModel = data.model; }
@@ -527,7 +557,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
                     const oldSessionId = (data as any).oldSessionId;
                     if (oldSessionId) {
                         try {
-                            const serverUrl = this.getServerUrl();
+                            const serverUrl = await this.resolveServerUrl();
                             await axios.post(`${serverUrl}/clear-session`, { sessionId: oldSessionId }, { timeout: 5000 });
                         } catch { }
                     }
@@ -539,7 +569,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
                     const model = (data as any).model || this.lastUsedModel || undefined;
                     const snapshotText = String((data as any).snapshotText || '');
                     try {
-                        const serverUrl = this.getServerUrl();
+                        const serverUrl = await this.resolveServerUrl();
                         await axios.post(`${serverUrl}/compact`, {
                             sessionId: sid,
                             model
@@ -612,7 +642,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
 
                         // Push runtime settings to local server (critical for MCP to actually work)
                         try {
-                            const serverUrl = this.getServerUrl();
+                            const serverUrl = await this.resolveServerUrl();
                             let parsedMcp: any[] = [];
                             if (settings.mcpConfig?.trim()) {
                                 try {
@@ -660,7 +690,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
                     await this._extensionContext.secrets.delete(this.secretApiKeyName);
                     this.output.appendLine('IsoCode: cleared stored LLM API key');
                     try {
-                        const serverUrl = this.getServerUrl();
+                        const serverUrl = await this.resolveServerUrl();
                         await axios.post(`${serverUrl}/config`, { LLM_API_KEY: '' }, { timeout: 8000 });
                     } catch (e: any) {
                         this.output.appendLine(`IsoCode: failed clearing runtime API key: ${e?.message || String(e)}`);
@@ -670,6 +700,105 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
                 }
                 case "get-models": {
                     await fetchAndPushModels();
+                    break;
+                }
+                case "test-connection": {
+                    try {
+                        const serverUrl = await this.resolveServerUrl();
+                        const [h, m, ob] = await Promise.all([
+                            axios.get(`${serverUrl}/health`, { timeout: 12000 }),
+                            axios.get(`${serverUrl}/models`, { timeout: 20000 }),
+                            axios.get(`${serverUrl}/onboarding/status`, { timeout: 15000 }).catch(() => ({ data: null })),
+                        ]);
+                        const modelsArr = Array.isArray(m.data?.models) ? m.data.models : [];
+                        const firstId =
+                            modelsArr.length > 0
+                                ? String(modelsArr[0].id || modelsArr[0].name || modelsArr[0].model || "").trim()
+                                : "";
+                        let sample: { ok?: boolean; reply?: string; error?: string; prompt?: string } | null = null;
+                        if (h.data?.ok && firstId) {
+                            try {
+                                const tr = await axios.post(
+                                    `${serverUrl}/onboarding/test-sample`,
+                                    { model: firstId },
+                                    { timeout: 180000 }
+                                );
+                                sample = tr.data || null;
+                            } catch (te: any) {
+                                sample = { ok: false, error: te?.message || String(te) };
+                            }
+                        }
+                        // Keep model dropdown in sync with successful test results.
+                        const refreshedModels = modelsArr.map((x: any) => ({
+                            id: x?.id || x?.name || x?.model || String(x),
+                            displayName: x?.displayName || x?.id || x?.name || x?.model || String(x),
+                        }));
+                        webviewView.webview.postMessage({
+                            type: 'models',
+                            value: refreshedModels,
+                        });
+                        webviewView.webview.postMessage({
+                            type: 'connection-test-result',
+                            value: {
+                                ok: true,
+                                health: h.data,
+                                models: m.data,
+                                onboarding: ob.data,
+                                sampleTest: sample,
+                            },
+                        });
+                    } catch (e: any) {
+                        webviewView.webview.postMessage({
+                            type: 'connection-test-result',
+                            value: {
+                                ok: false,
+                                error: e?.message || String(e),
+                                code: e?.code,
+                            },
+                        });
+                    }
+                    break;
+                }
+                case "ollama-pull": {
+                    const raw = data as { model?: string };
+                    const model = typeof raw?.model === "string" && raw.model.trim() ? raw.model.trim() : "qwen2.5-coder:7b";
+                    try {
+                        const serverUrl = await this.resolveServerUrl();
+                        await vscode.window.withProgress(
+                            {
+                                location: vscode.ProgressLocation.Notification,
+                                title: `IsoCode: pulling ${model}…`,
+                                cancellable: false,
+                            },
+                            async () => {
+                                const r = await axios.post(`${serverUrl}/onboarding/ollama/pull`, { model }, { timeout: 3_600_000 });
+                                const ok = r.data?.ok === true;
+                                if (ok) {
+                                    vscode.window.showInformationMessage(`IsoCode: finished pulling ${model}`);
+                                } else {
+                                    vscode.window.showErrorMessage(`IsoCode: pull failed — ${r.data?.error || "unknown"}`);
+                                }
+                                webviewView.webview.postMessage({
+                                    type: "ollama-pull-result",
+                                    value: { ok, model, ...r.data },
+                                });
+                                await fetchAndPushModels();
+                            }
+                        );
+                    } catch (e: any) {
+                        vscode.window.showErrorMessage(`IsoCode: pull failed — ${e?.message || String(e)}`);
+                        webviewView.webview.postMessage({
+                            type: "ollama-pull-result",
+                            value: { ok: false, model, error: e?.message || String(e) },
+                        });
+                    }
+                    break;
+                }
+                case "open-external": {
+                    const raw = String((data as { url?: string }).url || '').trim();
+                    if (/^https?:\/\//i.test(raw)) {
+                        await vscode.env.openExternal(vscode.Uri.parse(raw));
+                    }
                     break;
                 }
                 case "webview-ready": {
@@ -735,7 +864,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
                     // Compact conversation context (like /compact command)
                     const compactSessionId = (data as any).sessionId || 'default';
                     try {
-                        const serverUrl = this.getServerUrl();
+                        const serverUrl = await this.resolveServerUrl();
                         const result = await axios.post(`${serverUrl}/compact`, {
                             sessionId: compactSessionId,
                             model: this.lastUsedModel || undefined
@@ -767,7 +896,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
                     if (!newModel) break;
                     this.lastUsedModel = newModel;
                     try {
-                        const serverUrl = this.getServerUrl();
+                        const serverUrl = await this.resolveServerUrl();
                         const result = await axios.post(`${serverUrl}/switch-model`, {
                             sessionId: switchSessionId,
                             model: newModel
@@ -785,7 +914,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
                 }
                 case 'get-sessions': {
                     try {
-                        const serverUrl = this.getServerUrl();
+                        const serverUrl = await this.resolveServerUrl();
                         const result = await axios.get(`${serverUrl}/sessions`, { timeout: 8000 });
                         webviewView.webview.postMessage({
                             type: 'sessions',
@@ -947,7 +1076,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
     model?: string
     ) {
     try {
-        const serverUrl = this.getServerUrl();
+        const serverUrl = await this.resolveServerUrl();
         this.output.appendLine(`IsoCode: resuming agent session=${sessionId} decision=${decision} model=${model || 'session-default'} agentPlus=${this.lastUsedAgentPlus}`);
         const res = await axios.request({
             url: `${serverUrl}/chat`,
@@ -1121,11 +1250,11 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
                                     <button class="mode-pill" data-mode="agent" type="button" title="Multi-step agent with tools. Reads files, proposes diffs for review. You approve each change.">Agent</button>
                                     <button class="mode-pill" data-mode="agent_plus" type="button" title="Full autonomy. More steps, proactive exploration, aggressive tool use. For complex tasks.">Agent+</button>
                                 </div>
+                            </div>
+                            <div class="right-controls">
                                 <select id="model-select" class="mini-select">
                                     <option value="local">Local Model</option>
                                 </select>
-                            </div>
-                            <div class="right-controls">
                                 <button id="add-context-btn" class="md-icon-button" title="Add files, folder, or workspace to context">
                                     <span class="material-symbols-outlined">add_circle_outline</span>
                                 </button>

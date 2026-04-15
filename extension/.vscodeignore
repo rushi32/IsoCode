@@ -18,6 +18,7 @@ agent_server/**
 # KEEP compiled output
 !out/**
 !media/**
+!server/**
 !package.json
 !README.md
 !CHANGELOG.md

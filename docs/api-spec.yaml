@@ -10,7 +10,7 @@ info:
     Use with Accept: text/event-stream for streaming responses where noted.
     If ISOCODE_AUTH_TOKEN is configured on the server, protected endpoints require:
     Authorization: Bearer <token>
-  version: 1.0.1
+  version: 1.0.2
   contact:
     name: IsoCode
     url: https://github.com/rushi32/IsoCode
@@ -328,7 +328,7 @@ paths:
   /codebase/reindex:
     post:
       tags: [Codebase]
-      summary: Invalidate cache and reindex
+      summary: Invalidate cache and reindex file list; schedules full semantic (embedding) reindex in background
       requestBody:
         content:
           application/json:
@@ -345,6 +345,57 @@ paths:
                 properties:
                   ok: { type: boolean }
                   fileCount: { type: integer }
+                  semanticReindex: { type: string, description: 'scheduled when semantic index is enabled' }
+        '500':
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /codebase/semantic-status:
+    get:
+      tags: [Codebase]
+      summary: Semantic index status (chunk count, embedding dim)
+      parameters:
+        - name: root
+          in: query
+          schema: { type: string }
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  enabled: { type: boolean }
+                  chunkCount: { type: integer }
+                  embeddingDim: { type: string }
+                  lastFull: { type: string }
+        '500':
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /codebase/semantic-reindex:
+    post:
+      tags: [Codebase]
+      summary: Rebuild semantic index (embed all chunks) synchronously
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                root: { type: string }
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean }
+                  filesIndexed: { type: integer }
+                  chunkRows: { type: integer }
         '500':
           content:
             application/json:

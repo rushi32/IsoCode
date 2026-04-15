@@ -7,7 +7,7 @@
         "type": "git",
         "url": "https://github.com/rushi32/IsoCode"
     },
-    "version": "1.0.1",
+    "version": "1.0.2",
     "engines": {
         "vscode": "^1.85.0"
     },
@@ -16,7 +16,9 @@
         "Programming Languages"
     ],
     "activationEvents": [
-        "onView:isocode-sidebar-view"
+        "onView:isocode-sidebar-view",
+        "onCommand:isocode.explainSelection",
+        "onCommand:isocode.ask"
     ],
     "main": "./out/extension.js",
     "contributes": {
@@ -54,7 +56,19 @@
                 "isocode.serverUrl": {
                     "type": "string",
                     "default": "http://localhost:3000",
-                    "description": "URL of the IsoCode agent server"
+                    "description": "URL of the IsoCode agent server when isocode.useEmbeddedServer is false (manual npm start or remote)."
+                },
+                "isocode.useEmbeddedServer": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Start the bundled agent server inside the extension (recommended). Set false to use Server URL with a process you start yourself (e.g. npm start from the repo root)."
+                },
+                "isocode.embeddedServerPort": {
+                    "type": "number",
+                    "default": 3000,
+                    "minimum": 0,
+                    "maximum": 65535,
+                    "description": "Preferred TCP port for the embedded server. If busy, the next free port is used. Use 0 for an OS-assigned port."
                 },
                 "isocode.llmProvider": {
                     "type": "string",
@@ -127,7 +141,8 @@
     },
     "scripts": {
         "vscode:prepublish": "npm run compile",
-        "compile": "tsc -p ./",
+        "copy-server": "node scripts/copy-server.cjs",
+        "compile": "npm run copy-server && tsc -p ./",
         "watch": "tsc -watch -p ./",
         "pretest": "npm run compile && npm run lint",
         "lint": "eslint src --ext ts",
@@ -142,7 +157,16 @@
         "typescript": "^5.3.3"
     },
     "dependencies": {
+        "@babel/parser": "^7.29.2",
+        "@babel/traverse": "^7.29.0",
         "axios": "^1.6.5",
-        "diff": "^8.0.3"
+        "better-sqlite3": "^12.8.0",
+        "chokidar": "^5.0.0",
+        "diff": "^8.0.3",
+        "dotenv": "^17.2.3",
+        "express": "^5.2.1",
+        "puppeteer": "^24.36.0",
+        "turndown": "^7.2.2",
+        "zod": "^4.3.6"
     }
 }

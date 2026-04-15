@@ -202,6 +202,11 @@ function renderUnifiedDiff(diff) {
   let currentProvider = (state.currentProvider || '').toLowerCase();
   let prelimitSnapshot = state.prelimitSnapshot || '';
 
+  /** First-run panel: dismissed permanently via "Don't show again". */
+  let onboardingDismissed = state.onboardingDismissed === true;
+  /** From extension: embedded server vs external URL. */
+  let useEmbeddedServerInfo = state.useEmbeddedServerInfo !== false;
+
   let lastAtQuery = '';
   let atSearchTimeout = null;
   let pendingPermissionEl = null;
@@ -259,7 +264,297 @@ function renderUnifiedDiff(diff) {
       assistantMode: currentMode,
       currentProvider,
       prelimitSnapshot,
+      onboardingDismissed,
+      useEmbeddedServerInfo,
     });
+  }
+
+  /** @type {HTMLDivElement | null} */
+  let onboardingWelcomeEl = null;
+
+  function openExternalUrl(url) {
+    const u = String(url || '').trim();
+    if (/^https?:\/\//i.test(u)) {
+      vscode.postMessage({ type: 'open-external', url: u });
+    }
+  }
+
+  function removeOnboardingWelcome() {
+    if (onboardingWelcomeEl && onboardingWelcomeEl.parentNode) {
+      onboardingWelcomeEl.parentNode.removeChild(onboardingWelcomeEl);
+    }
+    onboardingWelcomeEl = null;
+  }
+
+  function renderOnboardingWelcome() {
+    if (!chatHistory || onboardingDismissed) return;
+    removeOnboardingWelcome();
+    const wrap = document.createElement('div');
+    wrap.id = 'iso-onboarding-welcome';
+    wrap.className = 'onboarding-welcome';
+    wrap.innerHTML =
+      '<div class="onboarding-card">' +
+      '<h2 class="onboarding-title">Welcome to IsoCode</h2>' +
+      '<p class="onboarding-lead" id="onboarding-lead"></p>' +
+      '<div id="onboarding-status" class="onboarding-status onboarding-status-pending" role="status">Checking connection…</div>' +
+      '<div id="onboarding-ollama-cli" class="onboarding-meta" role="status"></div>' +
+      '<div id="onboarding-install-guide" class="onboarding-install-guide hidden"></div>' +
+      '<div id="onboarding-models-hint" class="onboarding-models-hint"></div>' +
+      '<ol class="onboarding-steps">' +
+      '<li><strong>Ollama</strong> — <span class="onboarding-link-wrap"></span>' +
+      '<span class="onboarding-sub">After install, pull a coding model, e.g. <code>ollama pull qwen2.5-coder:7b</code>. Browse models: <span class="onboarding-link-wrap2"></span></span></li>' +
+      '<li><strong>LM Studio</strong> — <span class="onboarding-link-wrap3"></span>' +
+      '<span class="onboarding-sub">Load a model and start the local server (port 1234). Set API base to <code>http://localhost:1234/v1</code> in settings.</span></li>' +
+      '<li><strong>IsoCode settings</strong> — Use the gear button for provider, API base, and optional paid API key (stored securely).</li>' +
+      '</ol>' +
+      '<p class="onboarding-caption" id="onboarding-caption"></p>' +
+      '<div class="onboarding-actions">' +
+      '<button type="button" id="onboarding-pull-btn" class="md-button-outlined">Pull recommended model</button>' +
+      '<button type="button" id="onboarding-test-btn" class="md-button-filled">Test connection</button>' +
+      '<button type="button" id="onboarding-settings-btn" class="md-button-outlined">Open settings</button>' +
+      '<button type="button" id="onboarding-dismiss-btn" class="md-button-outlined">Don’t show again</button>' +
+      '</div>' +
+      '</div>';
+
+    const lead = wrap.querySelector('#onboarding-lead');
+    if (lead) {
+      lead.textContent = useEmbeddedServerInfo
+        ? 'The agent server starts with this extension—no separate terminal or npm start required. You still need a local LLM (Ollama or LM Studio) or a configured API.'
+        : 'Using an external IsoCode server: set isocode.serverUrl and ensure that process is running. Configure your LLM provider in settings.';
+    }
+
+    const w1 = wrap.querySelector('.onboarding-link-wrap');
+    if (w1) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'onboarding-link-btn';
+      b.textContent = 'Download Ollama';
+      b.onclick = () => openExternalUrl('https://ollama.com/download');
+      w1.appendChild(b);
+    }
+    const w2 = wrap.querySelector('.onboarding-link-wrap2');
+    if (w2) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'onboarding-link-btn';
+      b.textContent = 'ollama.com/library';
+      b.onclick = () => openExternalUrl('https://ollama.com/library');
+      w2.appendChild(b);
+    }
+    const w3 = wrap.querySelector('.onboarding-link-wrap3');
+    if (w3) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'onboarding-link-btn';
+      b.textContent = 'lmstudio.ai';
+      b.onclick = () => openExternalUrl('https://lmstudio.ai/');
+      w3.appendChild(b);
+    }
+
+    let recommendedPullModel = 'qwen2.5-coder:7b';
+    const pullBtn = wrap.querySelector('#onboarding-pull-btn');
+    if (pullBtn) {
+      pullBtn.onclick = () => {
+        pullBtn.disabled = true;
+        vscode.postMessage({ type: 'ollama-pull', model: recommendedPullModel });
+        setTimeout(function () {
+          pullBtn.disabled = false;
+        }, 2000);
+      };
+    }
+    const testBtn = wrap.querySelector('#onboarding-test-btn');
+    if (testBtn) {
+      testBtn.onclick = () => {
+        const st = wrap.querySelector('#onboarding-status');
+        if (st) {
+          st.className = 'onboarding-status onboarding-status-pending';
+          st.textContent = 'Testing connection…';
+        }
+        testBtn.disabled = true;
+        vscode.postMessage({ type: 'test-connection' });
+        setTimeout(() => {
+          testBtn.disabled = false;
+        }, 3000);
+      };
+    }
+    const settingsBtn = wrap.querySelector('#onboarding-settings-btn');
+    if (settingsBtn) {
+      settingsBtn.onclick = () => openSettings();
+    }
+    const dismissBtn = wrap.querySelector('#onboarding-dismiss-btn');
+    if (dismissBtn) {
+      dismissBtn.onclick = () => {
+        onboardingDismissed = true;
+        persistState();
+        removeOnboardingWelcome();
+      };
+    }
+
+    chatHistory.insertBefore(wrap, chatHistory.firstChild);
+    onboardingWelcomeEl = wrap;
+  }
+
+  function applyOnboardingStatusPayload(data) {
+    if (!onboardingWelcomeEl || onboardingDismissed || !data) return;
+    if (data.fetchError) {
+      const cliEl = onboardingWelcomeEl.querySelector('#onboarding-ollama-cli');
+      if (cliEl) {
+        cliEl.textContent = 'Could not load onboarding status: ' + String(data.fetchError);
+      }
+      return;
+    }
+    const prov = String(data.provider || '').toLowerCase();
+    const isOllamaProvider = prov === 'ollama';
+    const cli = data.ollamaCli || {};
+    const cliEl = onboardingWelcomeEl.querySelector('#onboarding-ollama-cli');
+    if (cliEl) {
+      if (!isOllamaProvider) {
+        cliEl.textContent =
+          'Provider: ' +
+          (data.provider || 'unknown') +
+          '. Ollama CLI detection applies when the server is set to the Ollama provider.';
+      } else if (cli.installed === true) {
+        cliEl.textContent = 'Ollama CLI: ' + (cli.version || 'detected');
+      } else {
+        cliEl.textContent =
+          'Ollama CLI: not found on PATH. Install Ollama below, then restart VS Code if the installer added PATH changes.';
+      }
+    }
+    const guideEl = onboardingWelcomeEl.querySelector('#onboarding-install-guide');
+    if (guideEl && data.installGuide && data.installGuide.steps) {
+      if (!isOllamaProvider || cli.installed === true) {
+        guideEl.classList.add('hidden');
+        guideEl.innerHTML = '';
+      } else {
+        guideEl.classList.remove('hidden');
+        const title = escapeHtml(data.installGuide.title || 'Install Ollama');
+        const steps = (data.installGuide.steps || [])
+          .map(function (s) {
+            return '<li>' + escapeHtml(String(s)) + '</li>';
+          })
+          .join('');
+        guideEl.innerHTML =
+          '<p class="onboarding-install-title"><strong>' + title + '</strong></p><ol class="onboarding-install-steps">' + steps + '</ol>';
+      }
+    }
+    const modelsHint = onboardingWelcomeEl.querySelector('#onboarding-models-hint');
+    const pullBtn = onboardingWelcomeEl.querySelector('#onboarding-pull-btn');
+    const rec = data.recommendedModel || 'qwen2.5-coder:7b';
+    if (pullBtn) {
+      if (!isOllamaProvider) {
+        pullBtn.style.display = 'none';
+      } else {
+        pullBtn.style.display = '';
+        pullBtn.onclick = function () {
+          pullBtn.disabled = true;
+          vscode.postMessage({ type: 'ollama-pull', model: rec });
+          setTimeout(function () {
+            pullBtn.disabled = false;
+          }, 2000);
+        };
+      }
+    }
+    if (modelsHint) {
+      const models = Array.isArray(data.models) ? data.models : [];
+      if (!isOllamaProvider) {
+        modelsHint.innerHTML =
+          '<span class="onboarding-models-ok">Using <strong>' +
+          escapeHtml(data.provider || 'LLM') +
+          '</strong>. Ensure the configured API base is reachable (see Test connection).</span>';
+      } else if (models.length === 0) {
+        modelsHint.innerHTML =
+          '<span class="onboarding-models-empty">No models detected yet. After Ollama is running, use <strong>Pull recommended model</strong> to download <code>' +
+          escapeHtml(rec) +
+          '</code>, or run <code>ollama pull ' +
+          escapeHtml(rec) +
+          '</code> in a terminal.</span>';
+      } else {
+        const names = models
+          .slice(0, 8)
+          .map(function (m) {
+            return escapeHtml(m.id || m.name || m.displayName || '');
+          })
+          .filter(Boolean);
+        const more = models.length > 8 ? ' +' + (models.length - 8) + ' more' : '';
+        modelsHint.innerHTML =
+          '<span class="onboarding-models-ok">Detected <strong>' +
+          models.length +
+          '</strong> local model(s): ' +
+          names.join(', ') +
+          more +
+          '</span>';
+        if (pullBtn) pullBtn.style.display = 'none';
+      }
+    }
+    const cap = onboardingWelcomeEl.querySelector('#onboarding-caption');
+    if (cap && data.setupHints && data.setupHints.caption) {
+      cap.textContent = data.setupHints.caption;
+    }
+  }
+
+  function updateOnboardingFromHealth(h) {
+    if (!onboardingWelcomeEl || onboardingDismissed) return;
+    const st = onboardingWelcomeEl.querySelector('#onboarding-status');
+    const cap = onboardingWelcomeEl.querySelector('#onboarding-caption');
+    const hints = h && h.setupHints ? h.setupHints : {};
+    if (cap && hints.caption) {
+      cap.textContent = hints.caption;
+    }
+    if (!st) return;
+    if (h && h.ok) {
+      st.className = 'onboarding-status onboarding-status-ok';
+      st.textContent = 'Connected to LLM backend (' + (h.provider || 'ok') + ').';
+    } else {
+      st.className = 'onboarding-status onboarding-status-err';
+      const err = (h && h.error) ? String(h.error) : 'Not reachable';
+      st.textContent = 'LLM backend: ' + err + ' — follow the steps above, then use Test connection.';
+    }
+  }
+
+  function updateConnectionTestResult(payload) {
+    if (!onboardingWelcomeEl || onboardingDismissed) return;
+    const st = onboardingWelcomeEl.querySelector('#onboarding-status');
+    const testBtn = onboardingWelcomeEl.querySelector('#onboarding-test-btn');
+    if (testBtn) testBtn.disabled = false;
+    if (!st) return;
+    if (!payload || !payload.ok) {
+      st.className = 'onboarding-status onboarding-status-err';
+      st.textContent = 'Test failed: ' + (payload && payload.error ? String(payload.error) : 'unknown error');
+      return;
+    }
+    const health = payload.health || {};
+    const models = payload.models || {};
+    const n = Array.isArray(models.models) ? models.models.length : 0;
+    const sample = payload.sampleTest || null;
+    if (payload.onboarding) {
+      applyOnboardingStatusPayload(payload.onboarding);
+    }
+    let msg = '';
+    if (health.ok) {
+      st.className = 'onboarding-status onboarding-status-ok';
+      msg =
+        'Test OK — provider ' +
+        (health.provider || '?') +
+        ', ' +
+        n +
+        ' model(s) listed.';
+      if (sample && sample.ok === true && sample.reply) {
+        msg += ' Sample prompt reply: "' + String(sample.reply).slice(0, 120) + (String(sample.reply).length > 120 ? '…' : '') + '"';
+      } else if (sample && sample.ok === false) {
+        msg += ' Sample prompt failed: ' + (sample.error || 'unknown');
+      } else if (n === 0) {
+        msg += ' Pull a model to start chatting.';
+      } else {
+        msg += ' You can start chatting.';
+      }
+      st.textContent = msg;
+    } else {
+      st.className = 'onboarding-status onboarding-status-err';
+      st.textContent =
+        'Agent server responded but LLM check failed: ' +
+        (health.error || 'unknown') +
+        (n ? ' (' + n + ' models listed anyway)' : '');
+    }
   }
 
   function buildPrelimitSnapshot() {
@@ -707,6 +1002,8 @@ function renderUnifiedDiff(diff) {
     const raw = promptInput.value.trim();
     if (!raw) return;
 
+    removeOnboardingWelcome();
+
     // Built-in slash commands (handled before workflow commands)
     if (raw.startsWith('/')) {
       const cmd = raw.split(/\s+/)[0].toLowerCase();
@@ -747,6 +1044,7 @@ function renderUnifiedDiff(diff) {
           '- MCP: external tool servers\n\n' +
           '**Tips:**\n' +
           '- Use `@` in the input to search and attach files\n' +
+          '- Use slash workflows like `/fix <scope>`, `/refactor <scope>`, `/optimize <scope>`\n' +
           '- Agent auto-gathers relevant context from your codebase\n' +
           '- Create `.isocode/rules.md` for project-specific instructions'
         );
@@ -787,6 +1085,7 @@ function renderUnifiedDiff(diff) {
       if (cmd === '/clear') {
         if (chatHistory) chatHistory.innerHTML = '';
         promptInput.value = '';
+        if (!onboardingDismissed) renderOnboardingWelcome();
         return;
       }
       if (cmd === '/new') {
@@ -796,6 +1095,7 @@ function renderUnifiedDiff(diff) {
         if (conversationManager) conversationManager.createConversation();
         if (chatHistory) chatHistory.innerHTML = '';
         promptInput.value = '';
+        if (!onboardingDismissed) renderOnboardingWelcome();
         return;
       }
 
@@ -807,9 +1107,50 @@ function renderUnifiedDiff(diff) {
             renderAgentMessage(result.content);
           } else if (result.action === 'clear-chat' && chatHistory) {
             chatHistory.innerHTML = '';
+            if (!onboardingDismissed) renderOnboardingWelcome();
           } else if (result.action === 'new-conversation' && conversationManager) {
             conversationManager.createConversation();
             if (chatHistory) chatHistory.innerHTML = '';
+          } else if (result.type === 'workflow' && typeof result.prompt === 'string' && result.prompt.trim()) {
+            const workflowPrompt = result.prompt.trim();
+            const selectedModel = modelSelect ? modelSelect.value : undefined;
+            const useAutoMode = result.autoMode !== false;
+            const useAgentPlus = result.agentPlus === true;
+
+            const userRow = createMessageRow('user', raw);
+            if (userRow && userRow.bubble) {
+              const inlineRetry = document.createElement('button');
+              inlineRetry.className = 'retry-inline-btn';
+              inlineRetry.textContent = 'Retry';
+              inlineRetry.onclick = () => {
+                lastFullPrompt = workflowPrompt;
+                lastAskOptions = { autoMode: useAutoMode, agentPlus: useAgentPlus, model: selectedModel };
+                isRetryResponse = true;
+                retryLastQuery();
+              };
+              userRow.bubble.appendChild(inlineRetry);
+            }
+            if (conversationManager) {
+              conversationManager.addMessage('user', raw);
+            }
+            maybeAutoSnapshotBeforeLimit(workflowPrompt);
+            lastUserMessage = raw;
+            lastFullPrompt = workflowPrompt;
+            lastAskOptions = { autoMode: useAutoMode, agentPlus: useAgentPlus, model: selectedModel };
+            setLoading(true, useAgentPlus ? 'Agent+ workflow running...' : 'Agent workflow running...');
+            vscode.postMessage({
+              type: 'ask',
+              value: workflowPrompt,
+              autoMode: useAutoMode,
+              agentPlus: useAgentPlus,
+              model: selectedModel,
+              contextBlobs: contextBlobs,
+              sessionId: getSessionId(),
+            });
+            promptInput.value = '';
+            persistState();
+            if (typeof updateRetryButton === 'function') updateRetryButton();
+            return;
           }
           promptInput.value = '';
           return;
@@ -903,6 +1244,54 @@ function renderUnifiedDiff(diff) {
     }, 200);
   }
 
+  function handleCommandAutocomplete() {
+    if (!promptInput || !autocompleteOverlay || !workflowCommands) return false;
+    const text = promptInput.value || '';
+    const caret = promptInput.selectionStart || text.length;
+    const uptoCaret = text.slice(0, caret);
+    // Only trigger command suggestions when editing the first token.
+    if (!uptoCaret.startsWith('/')) return false;
+    if (/\s/.test(uptoCaret)) return false;
+
+    const query = uptoCaret.slice(1);
+    const suggestions = workflowCommands.getSuggestions(query);
+    if (!suggestions || suggestions.length === 0) {
+      autocompleteOverlay.classList.add('hidden');
+      autocompleteIndex = -1;
+      return true;
+    }
+
+    autocompleteItems = suggestions.map((s) => ({
+      label: `${s.name} — ${s.description}`,
+      command: s.name
+    }));
+    autocompleteIndex = -1;
+    autocompleteOverlay.innerHTML = '';
+    const ul = document.createElement('ul');
+    autocompleteItems.forEach((item, index) => {
+      const li = document.createElement('li');
+      li.textContent = item.label;
+      li.dataset.index = String(index);
+      li.onclick = () => selectCommandSuggestion(index);
+      ul.appendChild(li);
+    });
+    autocompleteOverlay.appendChild(ul);
+    autocompleteOverlay.classList.remove('hidden');
+    return true;
+  }
+
+  function selectCommandSuggestion(index) {
+    if (!promptInput) return;
+    const item = autocompleteItems[index];
+    if (!item || !item.command) return;
+    promptInput.value = item.command + ' ';
+    promptInput.focus();
+    const pos = promptInput.value.length;
+    promptInput.selectionStart = promptInput.selectionEnd = pos;
+    autocompleteOverlay.classList.add('hidden');
+    autocompleteIndex = -1;
+  }
+
   function renderAutocompleteList(items) {
     if (!autocompleteOverlay) return;
     if (!items || items.length === 0) {
@@ -932,6 +1321,10 @@ function renderUnifiedDiff(diff) {
   function selectAutocompleteItem(index) {
     const item = autocompleteItems[index];
     if (!item) return;
+    if (item.command) {
+      selectCommandSuggestion(index);
+      return;
+    }
     vscode.postMessage({
       type: 'read-file-context',
       value: item.path,
@@ -986,10 +1379,31 @@ function renderUnifiedDiff(diff) {
   function parseUnifiedDiff(diff) {
   const lines = diff.split('\n');
   return lines.map(line => {
+    if (line.startsWith('@@')) return { type: 'hunk', text: line };
+    if (line.startsWith('diff ') || line.startsWith('index ') || line.startsWith('--- ') || line.startsWith('+++ ')) {
+      return { type: 'meta', text: line };
+    }
     if (line.startsWith('+')) return { type: 'add', text: line };
     if (line.startsWith('-')) return { type: 'del', text: line };
     return { type: 'ctx', text: line };
   });
+  }
+
+  function normalizeDiffMeta(msg) {
+    const riskRaw = String(msg && msg.riskLevel ? msg.riskLevel : '').toLowerCase();
+    const riskLevel = ['low', 'medium', 'high'].includes(riskRaw) ? riskRaw : 'medium';
+    const impactSummary = msg && msg.impactSummary ? String(msg.impactSummary) : '';
+    const explanations = Array.isArray(msg && msg.explanations)
+      ? msg.explanations
+          .filter((e) => e && typeof e === 'object')
+          .map((e, i) => ({
+            title: String(e.title || `Change ${i + 1}`),
+            description: String(e.description || '').trim(),
+            filePath: e.filePath ? String(e.filePath) : ''
+          }))
+          .filter((e) => e.description)
+      : [];
+    return { riskLevel, impactSummary, explanations };
   }
 
 
@@ -999,30 +1413,90 @@ function renderUnifiedDiff(diff) {
   bubble.innerHTML = '';
 
   const header = document.createElement('div');
-  header.className = 'diff-header';
+  header.className = 'diff-header compact';
   header.textContent = `Proposed changes: ${msg.filePath}`;
   bubble.appendChild(header);
+
+  const meta = normalizeDiffMeta(msg);
+  const metaBox = document.createElement('div');
+  metaBox.className = 'diff-meta-box';
+
+  const risk = document.createElement('div');
+  risk.className = `diff-risk risk-${meta.riskLevel}`;
+  risk.innerHTML = `<strong>Risk:</strong> ${escapeHtml(meta.riskLevel.toUpperCase())}`;
+  metaBox.appendChild(risk);
+
+  if (meta.impactSummary) {
+    const impact = document.createElement('div');
+    impact.className = 'diff-impact';
+    impact.innerHTML = `<strong>Codebase impact:</strong> ${escapeHtml(meta.impactSummary)}`;
+    metaBox.appendChild(impact);
+  }
+
+  if (meta.explanations.length > 0) {
+    const explTitle = document.createElement('div');
+    explTitle.className = 'diff-expl-title';
+    explTitle.textContent = 'Change explanations:';
+    metaBox.appendChild(explTitle);
+    const list = document.createElement('ul');
+    list.className = 'diff-expl-list';
+    meta.explanations.forEach((e) => {
+      const li = document.createElement('li');
+      li.innerHTML =
+        `<strong>${escapeHtml(e.title)}</strong>: ${escapeHtml(e.description)}` +
+        (e.filePath ? ` <code>${escapeHtml(e.filePath)}</code>` : '');
+      list.appendChild(li);
+    });
+    metaBox.appendChild(list);
+  }
+
+  bubble.appendChild(metaBox);
 
   const diffContainer = document.createElement('div');
   diffContainer.className = 'diff-container';
 
   const parsed = parseUnifiedDiff(msg.diff);
 
+  let changedLines = 0;
   parsed.forEach(l => {
     const line = document.createElement('div');
     line.className = `diff-line ${l.type}`;
     line.textContent = l.text;
+    if (l.type === 'add' || l.type === 'del') changedLines++;
     diffContainer.appendChild(line);
   });
 
   bubble.appendChild(diffContainer);
+  if (changedLines === 0) {
+    const hint = document.createElement('div');
+    hint.className = 'diff-nochange-hint';
+    hint.textContent = 'No modified lines detected in this patch. Ask agent to regenerate with actual edits.';
+    bubble.appendChild(hint);
+  }
 
   const actions = document.createElement('div');
   actions.className = 'diff-actions';
 
+  const viewBtn = document.createElement('button');
+  viewBtn.className = 'diff-btn-view';
+  viewBtn.textContent = 'View Diff';
+  viewBtn.onclick = () => {
+    vscode.postMessage({ type: 'preview-diff', filePath: msg.filePath, diff: msg.diff });
+  };
+
+  const finalizeDecision = (statusText) => {
+    actions.innerHTML = '';
+    const done = document.createElement('div');
+    done.className = 'diff-decision-status';
+    done.textContent = statusText;
+    actions.appendChild(done);
+  };
+
   const approve = document.createElement('button');
+  approve.className = 'diff-btn-apply';
   approve.textContent = 'Apply';
   approve.onclick = () => {
+    finalizeDecision('Applied. Waiting for next agent step...');
     vscode.postMessage({
       type: 'agent-decision',
       decision: 'approve',
@@ -1033,8 +1507,10 @@ function renderUnifiedDiff(diff) {
   };
 
   const reject = document.createElement('button');
+  reject.className = 'diff-btn-reject';
   reject.textContent = 'Reject';
   reject.onclick = () => {
+    finalizeDecision('Rejected. Waiting for agent to regenerate...');
     vscode.postMessage({
       type: 'agent-decision',
       decision: 'reject',
@@ -1044,8 +1520,10 @@ function renderUnifiedDiff(diff) {
   };
 
   const applyAll = document.createElement('button');
+  applyAll.className = 'diff-btn-apply-all';
   applyAll.textContent = 'Apply All';
   applyAll.onclick = () => {
+  finalizeDecision('Applying all pending diffs...');
   pendingDiffs.forEach(d => {
     vscode.postMessage({
       type: 'agent-decision',
@@ -1059,6 +1537,7 @@ function renderUnifiedDiff(diff) {
 };
 
 
+  actions.appendChild(viewBtn);
   actions.appendChild(approve);
   actions.appendChild(reject);
   actions.appendChild(applyAll);
@@ -1108,6 +1587,7 @@ function renderUnifiedDiff(diff) {
     });
     promptInput.addEventListener('keyup', (e) => {
       if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp' && e.key !== 'Enter') {
+        if (handleCommandAutocomplete()) return;
         handleAtAutocomplete();
       }
     });
@@ -1192,6 +1672,7 @@ function renderUnifiedDiff(diff) {
       if (chatHistory) chatHistory.innerHTML = '';
       prelimitSnapshot = '';
       persistState();
+      if (!onboardingDismissed) renderOnboardingWelcome();
     });
   }
 
@@ -1413,6 +1894,7 @@ function renderUnifiedDiff(diff) {
       }
       case 'clear-chat': {
         if (chatHistory) chatHistory.innerHTML = '';
+        if (!onboardingDismissed) renderOnboardingWelcome();
         break;
       }
       case 'sidebar-opened': {
@@ -1425,6 +1907,7 @@ function renderUnifiedDiff(diff) {
         }
         renderContextChips();
         persistState();
+        if (!onboardingDismissed) renderOnboardingWelcome();
         break;
       }
       case 'models': {
@@ -1531,7 +2014,8 @@ function renderUnifiedDiff(diff) {
         const h = message.value || {};
         currentProvider = String(h.provider || currentProvider || '').toLowerCase();
         persistState();
-        if (!h.ok && chatHistory) {
+        updateOnboardingFromHealth(h);
+        if (!h.ok && chatHistory && onboardingDismissed) {
           const provider = h.provider || 'LLM';
           const hint = provider === 'ollama'
             ? 'Run <code>ollama serve</code> and pull a model: <code>ollama pull qwen2.5-coder:7b</code>'
@@ -1540,9 +2024,51 @@ function renderUnifiedDiff(diff) {
               : 'Check your LLM API configuration.';
           const div = document.createElement('div');
           div.className = 'message system-message';
-          div.innerHTML = `<div class="message-content" style="color: var(--vscode-errorForeground, #f44); font-size: 0.85rem;">⚠️ ${escapeHtml(provider)} server not reachable. ${hint}</div>`;
+          div.innerHTML = `<div class="message-content" style="color: var(--vscode-errorForeground, #f44); font-size: 0.85rem;">${escapeHtml(provider)} server not reachable. ${hint}</div>`;
           chatHistory.appendChild(div);
           chatHistory.scrollTop = chatHistory.scrollHeight;
+        }
+        break;
+      }
+      case 'onboarding-info': {
+        const v = message.value || {};
+        if (typeof v.useEmbeddedServer === 'boolean') {
+          useEmbeddedServerInfo = v.useEmbeddedServer;
+          persistState();
+          const lead = onboardingWelcomeEl && onboardingWelcomeEl.querySelector('#onboarding-lead');
+          if (lead) {
+            lead.textContent = useEmbeddedServerInfo
+              ? 'The agent server starts with this extension—no separate terminal or npm start required. You still need a local LLM (Ollama or LM Studio) or a configured API.'
+              : 'Using an external IsoCode server: set isocode.serverUrl and ensure that process is running. Configure your LLM provider in settings.';
+          }
+        }
+        break;
+      }
+      case 'connection-test-result': {
+        updateConnectionTestResult(message.value || {});
+        break;
+      }
+      case 'onboarding-status': {
+        applyOnboardingStatusPayload(message.value || {});
+        break;
+      }
+      case 'ollama-pull-result': {
+        const v = message.value || {};
+        if (onboardingWelcomeEl && !onboardingDismissed) {
+          const mh = onboardingWelcomeEl.querySelector('#onboarding-models-hint');
+          if (mh) {
+            if (v.ok) {
+              mh.innerHTML =
+                '<span class="onboarding-models-ok">Pull finished for <code>' +
+                escapeHtml(String(v.model || '')) +
+                '</code>. Use <strong>Test connection</strong> to verify.</span>';
+            } else {
+              mh.innerHTML =
+                '<span class="onboarding-models-empty" style="color: var(--vscode-errorForeground, #f44);">Pull failed: ' +
+                escapeHtml(String(v.error || 'unknown')) +
+                '</span>';
+            }
+          }
         }
         break;
       }
@@ -1578,6 +2104,10 @@ function renderUnifiedDiff(diff) {
 
   // Tell extension host that webview boot completed
   vscode.postMessage({ type: 'webview-ready' });
+
+  if (!onboardingDismissed) {
+    renderOnboardingWelcome();
+  }
 
   // Request models after listener is ready so we don't miss the response
   vscode.postMessage({ type: 'get-models' });
