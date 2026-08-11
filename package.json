@@ -6,7 +6,8 @@
   "scripts": {
     "start": "node server/index.js",
     "acp-adapter": "node server/acp-adapter.js",
-    "test": "node cli/run-suite.js"
+    "test": "node cli/run-suite.js",
+    "test:anvil-bridge": "node --test tests/anvil-bridge.test.js"
   },
   "keywords": [
     "ai",

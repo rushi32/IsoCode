@@ -31,8 +31,8 @@
 IsoCode is a **local-first** coding agent inside VS Code. You get:
 
 - **Chat** — Direct Q&A with your local model (streaming).
-- **Agent** — Multi-step ReAct loop: plan → act (read/write files, search, shell, git, lint, test) → observe. Proposes file edits as diffs; you approve or reject.
-- **Agent+** — Same agent with full autonomy: auto-applies edits, more steps, no approval prompts.
+- **Agent** — Multi-step coding loop. Default engine is **Anvil** (Charge packing, Dies, Proof before done). Set `isocode.agentEngine` to `classic` for the original IsoCode ReAct + diff-approval loop.
+- **Agent+** — Same Anvil Heat with write/shell/git allowed (full autonomy). Classic Agent+ still auto-applies diffs if you switch the engine.
 
 All inference runs on your machine (Ollama, LM Studio) or your own API key (OpenAI). The server and extension are open source; no telemetry, no locked-in cloud.
 
@@ -50,7 +50,7 @@ Many IDEs and coding assistants rely on **cloud APIs and API keys**: your code a
 | **Privacy** | Code stays on your machine or your API; no required cloud | Code and prompts may be sent to vendor services |
 | **Lock-in** | Open source; switch editors or models anytime | Tied to vendor product and pricing |
 
-Use **IsoCode** when you want a local-first agent (plan → edit → approve) inside your editor, with no required subscription and no required cloud. Use other AI IDEs when you prefer their integrated experience and are fine with their API keys and data policies.
+Use **IsoCode** when you want a local-first agent inside your editor, with no required subscription and no required cloud. Agent mode can run the **Anvil** kernel so open models pack context, use Dies, and must pass Proof before finishing. Use other AI IDEs when you prefer their integrated experience and are fine with their API keys and data policies.
 
 ---
 
@@ -105,6 +105,9 @@ Open the `extension` folder in VS Code → press **F5** (Extension Development H
 
 - **Server:** `.env` — `LLM_API_BASE` (e.g. `http://localhost:11434/v1` for Ollama), `LLM_MODEL_ID`, `PORT`.
 - **Extension:** VS Code Settings → search “IsoCode” — set **Server URL** if not `http://localhost:3000`.
+- **Anvil engine (Agent mode):** put the Anvil repo next to IsoCode (`../anvil`) or set `ANVIL_ROOT` / `isocode.anvilRoot` to a checkout that has `out/kernel.js` (run `npm run compile` in Anvil). Set `isocode.agentEngine` to `classic` to use the original IsoCode agent. Chat mode is unchanged.
+
+Check `GET http://localhost:3000/anvil-status` — `"available": true` means Agent mode will run Anvil Heats.
 
 ### Security Configuration (recommended)
 

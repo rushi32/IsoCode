@@ -135,6 +135,20 @@
                     "type": "number",
                     "default": 30,
                     "description": "Number of context messages to send to the LLM"
+                },
+                "isocode.agentEngine": {
+                    "type": "string",
+                    "default": "anvil",
+                    "enum": [
+                        "anvil",
+                        "classic"
+                    ],
+                    "description": "Agent mode engine: anvil (Charge/Dies/Proof Heat) or classic IsoCode ReAct loop"
+                },
+                "isocode.anvilRoot": {
+                    "type": "string",
+                    "default": "",
+                    "description": "Path to the Anvil repo (must contain out/kernel.js). Empty = sibling ../anvil or ANVIL_ROOT env."
                 }
             }
         }

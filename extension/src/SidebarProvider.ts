@@ -662,6 +662,8 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
                                 }
                             }
                             const contextWindowValue = settings.contextWindow ? settings.contextWindow * 1024 : undefined;
+                            const agentEngine = config.get<string>('agentEngine', 'anvil');
+                            const anvilRoot = (config.get<string>('anvilRoot', '') || '').trim();
                             await axios.post(`${serverUrl}/config`, {
                                 PERMISSIONS: {
                                     run_shell: settings.shellPerm,
@@ -672,7 +674,9 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
                                 MAX_HISTORY_MESSAGES: settings.historyLimit,
                                 CONTEXT_WINDOW_SIZE: contextWindowValue,
                                 SYSTEM_PROMPT: settings.sysPrompt || undefined,
-                                LLM_API_KEY: activeApiKey || undefined
+                                LLM_API_KEY: activeApiKey || undefined,
+                                AGENT_ENGINE: agentEngine,
+                                ANVIL_ROOT: anvilRoot || undefined
                             }, { timeout: 10000 });
                             this.output.appendLine(`IsoCode: pushed settings to server (${serverUrl}/config), MCP servers=${parsedMcp.length}`);
                             if (parsedMcp.length > 0) {

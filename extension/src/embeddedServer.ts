@@ -115,12 +115,19 @@ export class EmbeddedServerManager implements vscode.Disposable {
         const preferredPort = this.getPreferredPort();
         const cwd = this.workspaceCwd();
 
-        const env = {
+        const cfg = vscode.workspace.getConfiguration('isocode');
+        const agentEngine = cfg.get<string>('agentEngine') || 'anvil';
+        const anvilRoot = (cfg.get<string>('anvilRoot') || '').trim();
+        const env: NodeJS.ProcessEnv = {
             ...process.env,
             ELECTRON_RUN_AS_NODE: '1',
             ISOCODE_EMBEDDED: '1',
             PORT: String(preferredPort),
+            AGENT_ENGINE: agentEngine,
         };
+        if (anvilRoot) {
+            env.ANVIL_ROOT = anvilRoot;
+        }
 
         this.log.appendLine(`Starting embedded server: node ${indexJs}`);
         this.log.appendLine(`Working directory: ${cwd}`);

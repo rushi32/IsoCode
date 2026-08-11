@@ -10,6 +10,7 @@ const crypto = require('crypto');
 const http = require('http');
 
 const { runAgent, compactSession, switchModel, activeAgents } = require('./agent');
+const { shouldUseAnvil, runAnvilHeat, abortHeat, anvilAvailable, engineName } = require('./anvilBridge');
 const { callLLM, streamChat, listModels, healthCheck } = require('./llm');
 const {
     detectOllamaCli,
@@ -127,7 +128,8 @@ app.get('/', (_req, res) => {
     <li><code>GET /onboarding/status</code> — Ollama CLI detection, models, install hints</li>
     <li><code>POST /onboarding/ollama/pull</code> — run <code>ollama pull</code> for a model</li>
     <li><code>POST /onboarding/test-sample</code> — verify LLM with a tiny prompt</li>
-    <li><code>POST /chat</code> — chat (streaming SSE) or agent mode</li>
+    <li><code>POST /chat</code> — chat (streaming SSE) or agent mode (Anvil Heat when AGENT_ENGINE=anvil)</li>
+    <li><code>GET /anvil-status</code> — Anvil kernel path and engine flag</li>
     <li><code>GET /codebase</code> — view project index</li>
     <li><code>POST /codebase/reindex</code> — refresh file index</li>
     <li><code>POST /compact</code> — compact conversation context</li>
@@ -181,6 +183,15 @@ app.get('/health', async (_req, res) => {
     res.json({ ...result, setupHints });
 });
 
+app.get('/anvil-status', (_req, res) => {
+    const { resolveAnvilRoot } = require('./anvilBridge');
+    res.json({
+        engine: engineName(),
+        available: anvilAvailable(),
+        root: resolveAnvilRoot(),
+    });
+});
+
 /* ------------------------------------------------------------------ */
 /* CONFIG                                                              */
 /* ------------------------------------------------------------------ */
@@ -215,6 +226,8 @@ app.post('/config', requireAuth, (req, res) => {
         if (incoming.LLM_MODEL_ID) runtime.LLM_MODEL_ID = incoming.LLM_MODEL_ID;
         if (incoming.LLM_PROVIDER) runtime.LLM_PROVIDER = incoming.LLM_PROVIDER;
         if (typeof incoming.LLM_API_KEY === 'string') runtime.LLM_API_KEY = incoming.LLM_API_KEY;
+        if (incoming.AGENT_ENGINE) runtime.AGENT_ENGINE = incoming.AGENT_ENGINE;
+        if (incoming.ANVIL_ROOT) runtime.ANVIL_ROOT = incoming.ANVIL_ROOT;
     } catch (e) {
         console.error('[Server] Failed applying runtime config:', e.message);
     }
@@ -351,7 +364,7 @@ app.post('/chat', async (req, res) => {
 
     try {
         console.log('[Server] Starting agent (SSE), model:', model || LLM_MODEL_ID, 'provider:', LLM_PROVIDER);
-        await runAgent({
+        const agentArgs = {
             sessionId,
             message: buildUserContent(message || ''),
             decision,
@@ -360,7 +373,16 @@ app.post('/chat', async (req, res) => {
             workspaceRoot: resolveWorkspaceRoot(workspaceRoot),
             send,
             maxSteps: 500
-        });
+        };
+        if (shouldUseAnvil({ autoMode: true, decision })) {
+            console.log('[Server] Agent engine: anvil');
+            await runAnvilHeat(agentArgs);
+        } else {
+            if (engineName() === 'anvil' && !anvilAvailable() && decision == null) {
+                send({ type: 'thought', content: 'Anvil kernel not found; using classic IsoCode agent. Set ANVIL_ROOT or clone Anvil as a sibling of IsoCode.' });
+            }
+            await runAgent(agentArgs);
+        }
         console.log('[Server] Agent finished');
     } catch (err) {
         console.error('[Server] Agent error:', err.message);
@@ -372,6 +394,7 @@ app.post('/chat', async (req, res) => {
 
 app.post('/stop-agent', requireAuth, (req, res) => {
     const { sessionId = 'default' } = req.body || {};
+    abortHeat(sessionId);
     const state = activeAgents.get(sessionId);
     if (state) {
         state.stopRequested = true;

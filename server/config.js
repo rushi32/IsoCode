@@ -93,6 +93,10 @@ module.exports = {
         ...(userConfig.PERMISSIONS || {})
     },
 
+    /** anvil = IsoCode UI + Anvil Heat loop; classic = original IsoCode agent.js */
+    AGENT_ENGINE: process.env.AGENT_ENGINE || userConfig.AGENT_ENGINE || 'anvil',
+    ANVIL_ROOT: process.env.ANVIL_ROOT || process.env.ISOCODE_ANVIL_ROOT || userConfig.ANVIL_ROOT || '',
+
     MCP_SERVERS: loadMcpServers(),
 
     CONTEXT_WINDOW_SIZE: process.env.CONTEXT_WINDOW_SIZE || userConfig.CONTEXT_WINDOW_SIZE || 16384,

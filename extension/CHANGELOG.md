@@ -4,6 +4,12 @@ All notable changes to the IsoCode VS Code extension are documented here. The pr
 
 ---
 
+## [Unreleased]
+
+### Added
+
+- **Anvil agent engine:** Agent mode can run the Anvil Heat kernel (Charge, Dies, Proof) behind the existing IsoCode `/chat` SSE UI. Settings: `isocode.agentEngine` (`anvil` | `classic`), `isocode.anvilRoot`. Server: `AGENT_ENGINE`, `ANVIL_ROOT`, `GET /anvil-status`. Falls back to classic IsoCode agent if the kernel is missing.
+
 ## [1.0.2] — Current
 
 ### Added
