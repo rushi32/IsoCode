@@ -279,12 +279,21 @@ function loadRecentSummaries(workspaceRoot, maxCount = 3) {
  * Build a context primer from recent session summaries.
  * Injected into agent system prompt so the LLM has memory of past sessions.
  */
-function buildMemoryContext(workspaceRoot) {
+function buildMemoryContext(workspaceRoot, query = '') {
     const summaries = loadRecentSummaries(workspaceRoot, 3);
     if (summaries.length === 0) return '';
-    const lines = summaries.map(s =>
-        `[${s.timestamp?.split('T')[0] || 'recent'}] ${s.summary?.slice(0, 200) || '(no summary)'}`
-    );
+    const terms = String(query || '').toLowerCase().split(/[\s,.;:!?()"'`{}[\]]+/).filter((t) => t.length > 3);
+    const scored = summaries.map((s) => {
+        const text = String(s.summary || '').toLowerCase();
+        let score = 0;
+        for (const term of terms) {
+            if (text.includes(term)) score += 1;
+        }
+        return { s, score };
+    }).sort((a, b) => b.score - a.score);
+    const picked = (terms.length > 0 ? scored.slice(0, 2).map((x) => x.s) : summaries.slice(0, 2));
+    const lines = picked.map(s => `[${s.timestamp?.split('T')[0] || 'recent'}] ${s.summary?.slice(0, 200) || '(no summary)'}`);
+    if (lines.length === 0) return '';
     return '\n\nRECENT SESSION MEMORY:\n' + lines.join('\n');
 }
 

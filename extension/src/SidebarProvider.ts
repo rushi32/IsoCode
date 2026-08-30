@@ -9,6 +9,7 @@ import { EmbeddedServerManager } from './embeddedServer';
 
 
 export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Disposable {
+    private static readonly ONBOARDING_SEEN_KEY = 'isocode.onboardingSeen';
     private output!: vscode.OutputChannel;
     private liveSyncDisposables: vscode.Disposable[] = [];
     private activeContextDebounce?: NodeJS.Timeout;
@@ -103,6 +104,24 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
         }
     }
 
+    /** Semantic index availability (better-sqlite3 / ABI / chunk stats). */
+    private async fetchSemanticStatus(): Promise<Record<string, unknown>> {
+        try {
+            const serverUrl = await this.resolveServerUrl();
+            const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || '';
+            const response = await axios.get(`${serverUrl}/codebase/semantic-status`, {
+                params: workspaceRoot ? { root: workspaceRoot } : {},
+                timeout: 10000,
+            });
+            return response.data || {};
+        } catch (e: any) {
+            return {
+                enabled: false,
+                fetchError: e?.code === 'ECONNREFUSED' ? 'Agent server not running' : e?.message || String(e),
+            };
+        }
+    }
+
     public resolveWebviewView(
         webviewView: vscode.WebviewView,
         context: vscode.WebviewViewResolveContext,
@@ -138,6 +157,71 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
             webviewView.webview.postMessage({ type: 'health', value: health });
             const onboardingStatus = await this.fetchOnboardingStatus();
             webviewView.webview.postMessage({ type: 'onboarding-status', value: onboardingStatus });
+        };
+
+        const pushRuntimeConfigToServer = async (): Promise<void> => {
+            try {
+                const cfg = vscode.workspace.getConfiguration('isocode');
+                const shellPerm = cfg.get<string>('shellPermissions', 'ask');
+                const editPerm = cfg.get<string>('editPermissions', 'ask');
+                const mcpEnabled = cfg.get<boolean>('mcpEnabled', false);
+                const mcpConfigText = cfg.get<string>('mcpConfig', '');
+                const sysPrompt = cfg.get<string>('systemPrompt', '');
+                const historyLimit = cfg.get<number>('historyLimit', 50);
+                const contextWindow = cfg.get<number>('contextWindow', 10);
+                const activeApiKey = (await this._extensionContext.secrets.get(this.secretApiKeyName)) || '';
+
+                let parsedMcp: any[] = [];
+                const hasMcpConfig = !!mcpConfigText?.trim();
+                if (hasMcpConfig) {
+                    try {
+                        let raw = mcpConfigText.trim();
+                        if (raw.startsWith('{')) raw = '[' + raw + ']';
+                        const parsed = JSON.parse(raw);
+                        if (Array.isArray(parsed)) {
+                            parsedMcp = parsed.filter((s: any) => s && s.name && s.command);
+                        }
+                    } catch (e: any) {
+                        this.output.appendLine(`IsoCode: MCP config parse failed during runtime sync: ${e?.message || String(e)}`);
+                    }
+                }
+                const effectiveMcpEnabled = mcpEnabled || parsedMcp.length > 0;
+
+                const contextWindowValue = contextWindow ? contextWindow * 1024 : undefined;
+                const agentEngine = cfg.get<string>('agentEngine', 'anvil');
+                const anvilRoot = (cfg.get<string>('anvilRoot', '') || '').trim();
+                const modelSimple = cfg.get<string>('modelSimple', 'qwen2.5-coder:7b');
+                const modelComplex = (cfg.get<string>('modelComplex', 'qwen3.6:27b') || '').trim();
+                const llmProvider = cfg.get<string>('llmProvider', 'ollama');
+                const llmApiBase = cfg.get<string>('llmApiBase', 'http://localhost:11434/v1');
+                const defaultModel = cfg.get<string>('defaultModel', 'qwen2.5-coder:7b');
+                const serverUrl = await this.resolveServerUrl();
+                await axios.post(`${serverUrl}/config`, {
+                    PERMISSIONS: {
+                        run_shell: shellPerm,
+                        write_file: editPerm,
+                        replace_in_file: editPerm
+                    },
+                    MCP_SERVERS: parsedMcp,
+                    MAX_HISTORY_MESSAGES: historyLimit,
+                    CONTEXT_WINDOW_SIZE: contextWindowValue,
+                    SYSTEM_PROMPT: sysPrompt || undefined,
+                    LLM_API_KEY: activeApiKey || undefined,
+                    LLM_PROVIDER: llmProvider,
+                    LLM_API_BASE: llmApiBase,
+                    LLM_MODEL_ID: defaultModel,
+                    AGENT_ENGINE: agentEngine,
+                    ANVIL_ROOT: anvilRoot || undefined,
+                    MODEL_SIMPLE: modelSimple || undefined,
+                    MODEL_COMPLEX: modelComplex || undefined
+                }, { timeout: 10000 });
+                if (effectiveMcpEnabled !== mcpEnabled) {
+                    await cfg.update('mcpEnabled', true, vscode.ConfigurationTarget.Global);
+                }
+                this.output.appendLine(`IsoCode: runtime config synced (MCP enabled=${effectiveMcpEnabled}, servers=${parsedMcp.length})`);
+            } catch (e: any) {
+                this.output.appendLine(`IsoCode: runtime config sync failed: ${e?.message || String(e)}`);
+            }
         };
 
         const postDocumentAsContext = (doc: vscode.TextDocument) => {
@@ -431,16 +515,36 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
 
                     const excludeGlob = excludePatterns.length > 0 ? `{${excludePatterns.join(',')}}` : undefined;
                     const files = await vscode.workspace.findFiles('**/*', excludeGlob);
-                    const matches = files
+                    const fileMatches = files
                         .filter(f =>
                             f.fsPath.toLowerCase().includes(query) ||
                             f.fsPath.split(/[\\/]/).pop()?.toLowerCase().includes(query)
                         )
-                        .slice(0, 10)
+                        .slice(0, 20)
                         .map(f => ({
                             label: f.fsPath.split(/[\\/]/).pop(),
-                            path: f.fsPath
+                            path: f.fsPath,
+                            kind: 'file'
                         }));
+
+                    const folderSet = new Set<string>();
+                    for (const f of files) {
+                        const parts = f.fsPath.split(/[\\/]/);
+                        for (let i = 1; i < parts.length - 1; i++) {
+                            const dir = parts.slice(0, i + 1).join(path.sep);
+                            folderSet.add(dir);
+                        }
+                    }
+                    const folderMatches = Array.from(folderSet)
+                        .filter((p) => p.toLowerCase().includes(query))
+                        .slice(0, 10)
+                        .map((p) => ({
+                            label: `📁 ${p.split(/[\\/]/).pop() || p}`,
+                            path: p,
+                            kind: 'folder'
+                        }));
+
+                    const matches = [...folderMatches, ...fileMatches].slice(0, 12);
 
                     webviewView.webview.postMessage({
                         type: "search-results",
@@ -539,6 +643,32 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
                     }
                     break;
                 }
+                case "read-folder-context": {
+                    const folderPath = data.value as string;
+                    try {
+                        const folderUri = vscode.Uri.file(folderPath);
+                        const pattern = new vscode.RelativePattern(folderUri, '**/*');
+                        const folderFiles = await vscode.workspace.findFiles(pattern, '**/node_modules/**', 40);
+                        const maxCharsPerFile = 8000;
+                        let added = 0;
+                        for (const f of folderFiles) {
+                            if (added >= 30) break;
+                            try {
+                                const doc = await vscode.workspace.openTextDocument(f);
+                                const text = doc.getText();
+                                const content = text.length > maxCharsPerFile ? text.slice(0, maxCharsPerFile) + '\n...[truncated]' : text;
+                                webviewView.webview.postMessage({
+                                    type: "add-context-blob",
+                                    value: { name: f.fsPath.split(/[\\/]/).pop(), content, path: f.fsPath }
+                                });
+                                added++;
+                            } catch { }
+                        }
+                    } catch (e) {
+                        console.error("Error reading folder context:", e);
+                    }
+                    break;
+                }
                 case "insert-at-cursor": {
                     const editor = vscode.window.activeTextEditor;
                     if (editor) {
@@ -597,6 +727,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
                     const historyLimit = config.get<number>('historyLimit', 50);
                     const contextWindow = config.get<number>('contextWindow', 10);
                     const mcpEnabled = config.get<boolean>('mcpEnabled', false);
+                    const effectiveMcpEnabled = mcpEnabled || !!(mcpCfg && String(mcpCfg).trim());
                     const hasApiKey = !!(await this._extensionContext.secrets.get(this.secretApiKeyName));
                     webviewView.webview.postMessage({
                         type: "settings",
@@ -607,7 +738,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
                             sysPrompt,
                             historyLimit,
                             contextWindow,
-                            mcpEnabled,
+                            mcpEnabled: effectiveMcpEnabled,
                             hasApiKey
                         }
                     });
@@ -661,6 +792,10 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
                                     webviewView.webview.postMessage({ type: 'addResponse', value: `⚠️ MCP config is not valid JSON: ${e.message}` });
                                 }
                             }
+                            const effectiveMcpEnabled = !!settings.mcpEnabled || parsedMcp.length > 0;
+                            if (effectiveMcpEnabled !== !!settings.mcpEnabled) {
+                                await config.update('mcpEnabled', true, vscode.ConfigurationTarget.Global);
+                            }
                             const contextWindowValue = settings.contextWindow ? settings.contextWindow * 1024 : undefined;
                             await axios.post(`${serverUrl}/config`, {
                                 PERMISSIONS: {
@@ -674,7 +809,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
                                 SYSTEM_PROMPT: settings.sysPrompt || undefined,
                                 LLM_API_KEY: activeApiKey || undefined
                             }, { timeout: 10000 });
-                            this.output.appendLine(`IsoCode: pushed settings to server (${serverUrl}/config), MCP servers=${parsedMcp.length}`);
+                            this.output.appendLine(`IsoCode: pushed settings to server (${serverUrl}/config), MCP enabled=${effectiveMcpEnabled}, servers=${parsedMcp.length}`);
                             if (parsedMcp.length > 0) {
                                 webviewView.webview.postMessage({ type: 'addResponse', value: `MCP servers configured: ${parsedMcp.map((s: any) => s.name).join(', ')}` });
                             }
@@ -803,7 +938,29 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
                 }
                 case "webview-ready": {
                     this.output.appendLine('IsoCode: webview ready');
+                    await pushRuntimeConfigToServer();
+                    const seen = this._extensionContext.globalState.get<boolean>(SidebarProvider.ONBOARDING_SEEN_KEY, false);
+                    webviewView.webview.postMessage({
+                        type: 'onboarding-visibility',
+                        value: { shouldShow: !seen, firstLaunch: !seen }
+                    });
                     await fetchAndPushModels();
+                    if (!seen) {
+                        setTimeout(() => {
+                            webviewView.webview.postMessage({ type: 'auto-setup-check' });
+                        }, 800);
+                    }
+                    const semanticStatus = await this.fetchSemanticStatus();
+                    if (semanticStatus.enabled === false) {
+                        webviewView.webview.postMessage({
+                            type: 'semantic-status-warning',
+                            value: semanticStatus,
+                        });
+                    }
+                    break;
+                }
+                case "onboarding-dismissed": {
+                    await this._extensionContext.globalState.update(SidebarProvider.ONBOARDING_SEEN_KEY, true);
                     break;
                 }
                 case 'preview-diff': {
@@ -820,7 +977,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
                 }
                 const id = (typeof sessionId === 'string' && sessionId) ? sessionId : 'default';
                 const modelForResume = (data as any).model || this.lastUsedModel;
-                this.resumeAgentStream(id, webviewView, decision || 'reject', modelForResume);
+                this.resumeAgentStream(id, webviewView, decision || 'reject', modelForResume, typeof diff === 'string' ? diff : undefined);
                 break;
                 }
                 case 'chat-apply-code': {
@@ -924,6 +1081,81 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
                         webviewView.webview.postMessage({
                             type: 'sessions',
                             value: { active: [], saved: [] }
+                        });
+                    }
+                    break;
+                }
+                case 'get-capabilities': {
+                    try {
+                        const serverUrl = await this.resolveServerUrl();
+                        const result = await axios.get(`${serverUrl}/capabilities`, { timeout: 10000 });
+                        webviewView.webview.postMessage({
+                            type: 'capabilities',
+                            value: result.data || {}
+                        });
+                    } catch (e: any) {
+                        webviewView.webview.postMessage({
+                            type: 'capabilities',
+                            value: {
+                                modes: { chatTools: true, agentTools: true, agentPlusTools: true },
+                                skills: ['fix', 'refactor', 'optimize', 'compact', 'grasp'],
+                                tools: []
+                            }
+                        });
+                    }
+                    break;
+                }
+                case 'mcp-list-tools': {
+                    try {
+                        await pushRuntimeConfigToServer();
+                        const serverUrl = await this.resolveServerUrl();
+                        const [statusRes, result] = await Promise.all([
+                            axios.get(`${serverUrl}/mcp-status`, { timeout: 10000 }).catch(() => ({ data: null })),
+                            axios.get(`${serverUrl}/mcp/tools`, { timeout: 25000 })
+                        ]);
+                        const data = result.data || {};
+                        const tools = Array.isArray(data.tools_flat) ? data.tools_flat : [];
+                        const servers = data.servers || {};
+                        const diagnostics = Array.isArray(data.diagnostics) ? data.diagnostics : [];
+                        const configured = Number(statusRes?.data?.configured ?? data.configured ?? 0);
+                        const connected = Number(data.connected ?? 0);
+                        const configuredNames = Array.isArray(statusRes?.data?.servers)
+                            ? statusRes.data.servers.map((s: any) => s?.name).filter(Boolean)
+                            : [];
+                        let msg = '**MCP tool connectivity**\n\n';
+                        msg += `- Configured servers: ${configured}${configuredNames.length ? ' (' + configuredNames.join(', ') + ')' : ''}\n`;
+                        if (configured > 0) {
+                            msg += `- Connected: ${connected}/${configured}\n`;
+                        }
+                        const serverNames = Object.keys(servers);
+                        if (serverNames.length === 0) {
+                            msg += '- No MCP servers connected.\n';
+                        } else {
+                            for (const s of serverNames) {
+                                const sv = servers[s];
+                                if (sv?.error) msg += `- ${s}: error: ${sv.error}\n`;
+                                else msg += `- ${s}: connected\n`;
+                            }
+                        }
+                        if (tools.length > 0) {
+                            msg += '\n**Available MCP tools**\n';
+                            msg += tools.slice(0, 60).map((t: any) => `- \`${t.server}.${t.tool}\` — ${t.description || ''}`).join('\n');
+                        } else {
+                            msg += '\n- No tools discovered from connected MCP servers.';
+                            msg += '\n- Check `isocode.mcpEnabled=true` and valid `isocode.mcpConfig` JSON.';
+                            if (configured <= 0) {
+                                msg += '\n- Server currently has 0 MCP servers configured.';
+                            }
+                        }
+                        if (diagnostics.length > 0) {
+                            msg += '\n\n**Diagnostics**\n';
+                            msg += diagnostics.map((d: string) => `- ${d}`).join('\n');
+                        }
+                        webviewView.webview.postMessage({ type: 'addResponse', value: msg });
+                    } catch (e: any) {
+                        webviewView.webview.postMessage({
+                            type: 'addResponse',
+                            value: '❌ MCP list tools failed: ' + (e?.message || String(e))
                         });
                     }
                     break;
@@ -1073,7 +1305,8 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
     sessionId: string,
     webviewView: vscode.WebviewView,
     decision: 'approve' | 'reject',
-    model?: string
+    model?: string,
+    diff?: string
     ) {
     try {
         const serverUrl = await this.resolveServerUrl();
@@ -1084,6 +1317,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
         data: {
             sessionId,
             decision,
+            diff: diff || undefined,
             autoMode: true,
             agentPlus: this.lastUsedAgentPlus,
             model: model || undefined
@@ -1345,6 +1579,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider, vscode.Dispo
                         
                         <div class="input-wrapper">
                             <textarea id="prompt-input" placeholder="Ask IsoCode or type @ for context..."></textarea>
+                            <span id="prompt-token-count" class="prompt-token-count" title="Estimated prompt tokens">0 tokens</span>
                             <button id="stop-btn" class="md-icon-button stop-btn-hidden" title="Stop">
                                 <span class="material-symbols-outlined">stop_circle</span>
                             </button>

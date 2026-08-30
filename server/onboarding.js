@@ -4,6 +4,112 @@
 const { spawn } = require('child_process');
 
 const RECOMMENDED_CHAT_MODEL = 'qwen2.5-coder:7b';
+const MIN_OLLAMA_VERSION = '0.33.0';
+
+/**
+ * @param {string} versionLine
+ * @returns {{ major: number, minor: number, patch: number } | null}
+ */
+function parseOllamaSemver(versionLine) {
+    const m = String(versionLine || '').match(/(\d+)\.(\d+)\.(\d+)/);
+    if (!m) return null;
+    return { major: Number(m[1]), minor: Number(m[2]), patch: Number(m[3]) };
+}
+
+/**
+ * Anvil Agent mode needs Ollama tool calling (reliable from 0.33+).
+ * @param {string | undefined} versionLine
+ */
+function isOllamaVersionSupported(versionLine) {
+    const v = parseOllamaSemver(versionLine);
+    if (!v) return { ok: false, reason: 'unknown', minVersion: MIN_OLLAMA_VERSION };
+    if (v.major > 0 || v.minor >= 33) return { ok: true };
+    return { ok: false, reason: 'too_old', minVersion: MIN_OLLAMA_VERSION };
+}
+
+/**
+ * @param {Array<{ id?: string, name?: string, model?: string }>} models
+ * @param {string} [recommended]
+ */
+function pickBestModel(models, recommended = RECOMMENDED_CHAT_MODEL) {
+    const ids = (models || [])
+        .map((m) => String(m.id || m.name || m.model || '').trim())
+        .filter(Boolean);
+    if (ids.includes(recommended)) return recommended;
+    const coder = ids.find((id) => /coder|code|qwen/i.test(id));
+    if (coder) return coder;
+    return ids[0] || recommended;
+}
+
+/**
+ * @param {{ provider?: string, ollamaCli?: { installed?: boolean, version?: string }, health?: { ok?: boolean }, models?: unknown[] }} input
+ */
+function assessReadiness(input) {
+    const prov = String(input.provider || 'ollama').toLowerCase();
+    const modelIds = (input.models || [])
+        .map((m) => String(m.id || m.name || m.model || '').trim())
+        .filter(Boolean);
+
+    if (prov !== 'ollama') {
+        const ready = input.health?.ok === true && modelIds.length > 0;
+        return {
+            ready,
+            step: ready ? 3 : modelIds.length ? 2 : 1,
+            message: ready ? 'Ready to chat' : 'Configure LLM API base in settings',
+            suggestedModel: modelIds[0] || null,
+        };
+    }
+
+    const cli = input.ollamaCli || {};
+    if (!cli.installed) {
+        return {
+            ready: false,
+            step: 1,
+            message: 'Install Ollama (one-time)',
+            suggestedModel: RECOMMENDED_CHAT_MODEL,
+            needsInstall: true,
+        };
+    }
+
+    const ver = isOllamaVersionSupported(cli.version);
+    if (!ver.ok && ver.reason === 'too_old') {
+        return {
+            ready: false,
+            step: 1,
+            message: `Upgrade Ollama to ${ver.minVersion}+ for Agent mode`,
+            suggestedModel: RECOMMENDED_CHAT_MODEL,
+            needsUpgrade: true,
+            minVersion: ver.minVersion,
+        };
+    }
+
+    if (modelIds.length === 0) {
+        return {
+            ready: false,
+            step: 2,
+            message: 'Pull a coding model (one click below)',
+            suggestedModel: RECOMMENDED_CHAT_MODEL,
+            needsPull: true,
+        };
+    }
+
+    if (!input.health?.ok) {
+        return {
+            ready: false,
+            step: 2,
+            message: 'Start Ollama, then test connection',
+            suggestedModel: pickBestModel(input.models),
+            needsServe: true,
+        };
+    }
+
+    return {
+        ready: true,
+        step: 3,
+        message: 'Ready — Agent mode uses Anvil Heat (Proof + HIR 0)',
+        suggestedModel: pickBestModel(input.models),
+    };
+}
 
 /**
  * @returns {Promise<{ installed: boolean, version?: string, error?: string }>}
@@ -117,5 +223,10 @@ module.exports = {
     detectOllamaCli,
     getOllamaInstallGuide,
     pullOllamaModel,
-    RECOMMENDED_CHAT_MODEL
+    RECOMMENDED_CHAT_MODEL,
+    MIN_OLLAMA_VERSION,
+    parseOllamaSemver,
+    isOllamaVersionSupported,
+    pickBestModel,
+    assessReadiness,
 };

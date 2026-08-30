@@ -1,18 +1,79 @@
 /**
  * SQLite storage for semantic code chunks and embedding vectors (Float32 BLOB).
+ * Lazy-loads better-sqlite3 so ABI mismatches never crash the server at startup.
  */
 const fs = require('fs');
 const path = require('path');
 
-let Database;
-try {
-    Database = require('better-sqlite3');
-} catch (e) {
+let Database = null;
+let loadError = null;
+let loadAttempted = false;
+
+function isAbiMismatchError(err) {
+    const msg = String(err?.message || err).toLowerCase();
+    return /abi|node_module_version|compiled against|different node\.js|was compiled|invalid ELF/i.test(msg);
+}
+
+function loadDatabase() {
+    if (loadAttempted) return Database;
+    loadAttempted = true;
+
+    if (process.env.ISOCODE_TEST_SQLITE_FAIL === 'abi') {
+        loadError = new Error(
+            "The module 'better_sqlite3.node' was compiled against a different Node.js version"
+        );
+        Database = null;
+        return null;
+    }
+    if (process.env.ISOCODE_TEST_SQLITE_FAIL === 'missing') {
+        loadError = new Error('better-sqlite3 is not available (npm install better-sqlite3)');
+        Database = null;
+        return null;
+    }
+
+    try {
+        Database = require('better-sqlite3');
+    } catch (e) {
+        loadError = e;
+        Database = null;
+        console.warn('[semantic-db] better-sqlite3 unavailable:', e.message || e);
+    }
+    return Database;
+}
+
+/**
+ * @returns {{ enabled: boolean, reason: string|null, abiMismatch: boolean }}
+ */
+function getSemanticStatus() {
+    loadDatabase();
+    if (Database) {
+        return { enabled: true, reason: null, abiMismatch: false };
+    }
+    const reason = loadError
+        ? String(loadError.message || loadError)
+        : 'better-sqlite3 is not available (npm install better-sqlite3)';
+    return {
+        enabled: false,
+        reason,
+        abiMismatch: loadError ? isAbiMismatchError(loadError) : false,
+    };
+}
+
+/** @internal test hook */
+function _resetForTests() {
     Database = null;
+    loadError = null;
+    loadAttempted = false;
 }
 
 function openDb(workspaceRoot) {
-    if (!Database) {
+    if (!loadDatabase()) {
+        const st = getSemanticStatus();
+        if (st.abiMismatch) {
+            throw new Error(
+                'better-sqlite3 ABI mismatch — run `npm rebuild better-sqlite3` for your Node.js version'
+            );
+        }
         throw new Error('better-sqlite3 is not available (npm install better-sqlite3)');
     }
     const dir = path.join(workspaceRoot, '.isocode');
@@ -127,4 +188,6 @@ module.exports = {
     blobToFloat32,
     setMeta,
     getMeta,
+    getSemanticStatus,
+    _resetForTests,
 };

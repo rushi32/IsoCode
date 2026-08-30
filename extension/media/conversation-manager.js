@@ -226,12 +226,20 @@ class ConversationManager {
 
             const deleteBtn = document.createElement('button');
             deleteBtn.className = 'md-icon-button';
-            deleteBtn.style.cssText = 'position: absolute; top: 12px; right: 8px; width: 32px; height: 32px; opacity: 0;';
+            deleteBtn.style.cssText = 'position: absolute; top: 12px; right: 8px; width: 32px; height: 32px; opacity: 0.9; z-index: 2;';
             deleteBtn.innerHTML = '<span class="material-symbols-outlined" style="font-size: 18px;">delete</span>';
             deleteBtn.onclick = (e) => {
                 e.stopPropagation();
-                if (confirm('Delete this conversation?')) {
+                const ok = typeof confirm === 'function' ? confirm('Delete this conversation?') : true;
+                if (ok) {
+                    const wasCurrent = conv.id === this.currentConversationId;
                     this.deleteConversation(conv.id);
+                    if (wasCurrent) {
+                        const nextConv = this.getCurrentConversation();
+                        if (typeof window.onIsoCodeSwitchConversation === 'function') {
+                            window.onIsoCodeSwitchConversation(nextConv.id, nextConv.messages);
+                        }
+                    }
                     this.renderHistorySidebar();
                 }
             };

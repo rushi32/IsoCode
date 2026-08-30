@@ -8,11 +8,23 @@ const activeAgents = new Map();
 
 const { callLLM, listModels } = require('./llm');
 const { runTool, TOOL_DEFINITIONS } = require('./tools');
+const { writeAuditEvent } = require('./audit');
 
 /** Max attempts per agent step for LLM transport errors (independent of output validation retries). */
 const MAX_LLM_TRANSPORT_RETRIES = 3;
 /** Max attempts to get a valid, executable agent response (empty, unparseable, invalid tool). */
 const MAX_AGENT_OUTPUT_RETRIES = 3;
+const DEFAULT_STEP_TIMEOUT_MS = 90000;
+const FAST_PATH_MAX_STEPS = 8;
+const FAST_PATH_NO_PROGRESS_LIMIT = 10;
+
+const AGENT_STATES = {
+    PLANNING: 'planning',
+    EXECUTING: 'executing',
+    WAITING_APPROVAL: 'waiting_approval',
+    BLOCKED: 'blocked',
+    DONE: 'done'
+};
 
 const toolNameSet = new Set(TOOL_DEFINITIONS.map((t) => t.name));
 // Implemented in runTool() but omitted from TOOL_DEFINITIONS (legacy browser helper).
@@ -21,6 +33,100 @@ toolNameSet.add('perform_browser_task');
 function logAgentEvent(kind, detail, meta = {}) {
     const extra = Object.keys(meta).length ? ` ${JSON.stringify(meta)}` : '';
     console.log(`[Agent] ${kind}: ${detail}${extra}`);
+}
+
+function setAgentState(state, send, nextState, reason = '', meta = {}) {
+    if (!state || !send) return;
+    if (state.agentState === nextState && !reason) return;
+    state.agentState = nextState;
+    const payload = { type: 'agent_state', state: nextState, reason, ...meta };
+    send(payload);
+    writeAuditEvent({
+        kind: 'agent_state',
+        sessionId: state.sessionId,
+        state: nextState,
+        reason,
+        meta
+    });
+    logAgentEvent('state', nextState, reason ? { reason, ...meta } : meta);
+}
+
+function isFastPathEligible(message) {
+    const msg = String(message || '').trim();
+    if (!msg) return true;
+    if (msg.length > 220) return false;
+    if (/\n/.test(msg)) return false;
+    return !/(refactor|multi-file|sprint|roadmap|architecture|benchmark|optimize|migrate|all files)/i.test(msg);
+}
+
+function shouldEnforcePlanTracking(message) {
+    const msg = String(message || '');
+    if (!msg.trim()) return false;
+    if (/\n\s*\d+\.\s/.test(msg)) return true;
+    if (/\b(plan|steps?|roadmap|todo|checklist|phases?|multi[-\s]?step|all tasks)\b/i.test(msg)) return true;
+    return false;
+}
+
+function needsExternalEvidence(message) {
+    const msg = String(message || '').toLowerCase();
+    if (!msg.trim()) return false;
+    const temporal = /\b(latest|current|today|newest|up[-\s]?to[-\s]?date|release|version|pricing|news|recent)\b/.test(msg);
+    const externalDomain = /\b(openai|anthropic|google|gemini|claude|gpt|model|api|sdk|documentation|docs|website|web|internet)\b/.test(msg);
+    const explicitBrowse = /\b(web\s*search|search\s+web|browse|look\s+up|check\s+online|chromedevtools|chrome\s*devtools|mcp)\b/.test(msg);
+    return explicitBrowse || (temporal && externalDomain);
+}
+
+function looksLikeNoToolRefusal(text) {
+    const t = String(text || '').toLowerCase();
+    if (!t.trim()) return false;
+    return (
+        /don't\s+currently\s+have.*mcp/.test(t) ||
+        /do not\s+currently\s+have.*mcp/.test(t) ||
+        /no\s+mcp\s+servers?\s+connected/.test(t) ||
+        /i\s+(can't|cannot)\s+(access|use).*(mcp|external tools?)/.test(t) ||
+        /external.*tools?.*(not|un)available/.test(t)
+    );
+}
+
+function userExplicitlyAskedDocs(message) {
+    const m = String(message || '');
+    if (!m.trim()) return false;
+    return /\b(readme|documentation|docs?|changelog|guide|manual|how\s*to|setup\s+instructions)\b/i.test(m);
+}
+
+function pathLooksLikeDocs(filePath) {
+    const p = String(filePath || '').replace(/\\/g, '/').toLowerCase();
+    return /(^|\/)(readme(\.[a-z0-9]+)?|changelog(\.[a-z0-9]+)?|docs?|documentation)(\/|$)/.test(p);
+}
+
+function withTimeout(promise, ms, label) {
+    if (!Number.isFinite(ms) || ms <= 0) return promise;
+    let timer = null;
+    const timeoutPromise = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label || 'operation'}_timeout`)), ms);
+    });
+    return Promise.race([promise, timeoutPromise]).finally(() => {
+        if (timer) clearTimeout(timer);
+    });
+}
+
+function pushVerification(state, event) {
+    if (!state) return;
+    if (!state.verification) state.verification = [];
+    state.verification.push({ ...event, at: new Date().toISOString() });
+    if (state.verification.length > 20) state.verification = state.verification.slice(-20);
+}
+
+function buildVerificationSummary(state) {
+    const events = Array.isArray(state?.verification) ? state.verification : [];
+    if (events.length === 0) return '';
+    const lines = events.slice(-6).map((e) => {
+        const tool = e.tool || 'tool';
+        const status = e.status || 'unknown';
+        const detail = e.detail ? ` - ${e.detail}` : '';
+        return `- ${tool}: ${status}${detail}`;
+    });
+    return `Verification summary:\n${lines.join('\n')}`;
 }
 
 function isEmptyLlmOutput(raw) {
@@ -131,6 +237,13 @@ function isMeaningfulDiff(diffText) {
     return (stats.added + stats.removed) > 0 && hasHunk;
 }
 
+function hasMalformedHunks(diffText) {
+    const s = String(diffText || '');
+    const hunkLines = s.split('\n').filter((l) => l.startsWith('@@'));
+    if (hunkLines.length === 0) return true;
+    return hunkLines.some((h) => !/^@@\s-\d+(?:,\d+)?\s\+\d+(?:,\d+)?\s@@/.test(h));
+}
+
 function estimateRiskLevel(diffText) {
     const d = String(diffText || '');
     const { added, removed, filesChanged } = summarizePatchStats(d);
@@ -177,7 +290,7 @@ function enrichDiffRequest(payload) {
         impactSummary
     };
 }
-const { MAX_HISTORY_MESSAGES, CONTEXT_WINDOW_SIZE, LLM_PROVIDER, SWARM_MAX_WORKERS, SWARM_VISION_MODEL, MAX_AGENT_RESPONSE_TOKENS } = require('./config.js');
+const { MAX_HISTORY_MESSAGES, CONTEXT_WINDOW_SIZE, LLM_PROVIDER, SWARM_MAX_WORKERS, SWARM_VISION_MODEL, MAX_AGENT_RESPONSE_TOKENS, AGENT_STEP_TIMEOUT_MS } = require('./config.js');
 const { trimForContextWindow, truncateToolResult, shouldAutoCompact, compactConversation, estimateMessagesTokens, saveSessionSummary, buildMemoryContext } = require('./context-manager.js');
 const { saveConversation, getProjectContextSummary, discoverProjectType } = require('./store.js');
 const { getIndex, buildProjectMap, gatherAutoContext } = require('./codebase.js');
@@ -367,6 +480,7 @@ TASK PLANNING — MANDATORY FOR EVERY NON-TRIVIAL REQUEST:
 Before implementing, you MUST create a plan using a thought ONCE at the start:
 {"type":"thought","content":"PLAN:\\n1. [task 1]\\n2. [task 2]\\n...\\nLet me start with task 1."}
 Do NOT repeat the same plan thought in later turns; only PROGRESS thoughts after that.
+For simple one-step tasks (create file, small edit, quick command), skip long plan and take action immediately.
 
 After completing each task in your plan, emit a thought tracking progress:
 {"type":"thought","content":"PROGRESS: Completed task 1. Moving to task 2."}
@@ -438,9 +552,21 @@ WORKFLOW for coding tasks:
 5. CONTINUE: Move to next task. Track progress with thoughts.
 6. FINALIZE: When ALL tasks are done, summarize results (final)
 
+EXTERNAL-EVIDENCE POLICY (for web/current facts):
+- If question asks for latest/current/recent factual info or online lookup, you MUST gather evidence first.
+- First discover tools via mcp_list_tools.
+- Then run suitable mcp_call_tool web/search/docs tool (or browser/read_url fallback).
+- Only after evidence, emit final with source URLs.
+- Never answer these from memory.
+- If MCP/web tools are unavailable after trying, DO NOT refuse. Provide the best possible fallback answer and clearly mark it as potentially outdated.
+
 CRITICAL RULES:
 - NEVER emit {"type":"final"} before all tasks are complete.
 - ALWAYS use tools. If the user asks to run something → run_shell. Open URL → open_in_system_browser. Install → run_shell.
+- For time-sensitive factual queries (latest/current releases, prices, model names, news), do NOT answer from memory. First call mcp_list_tools, then use suitable web/search MCP tool, and cite source URLs in final.
+- If user asks for code/style/file edits, DO NOT return raw code block in final. You MUST emit tool action and then diff_request (Agent) or write_file/replace_in_file (Agent+).
+- Never claim "system constraints prevent file edits" in this environment. If one approach fails, try different tool path.
+- Do NOT create README/docs/changelog/comments unless user explicitly asks for documentation.
 - Read a file BEFORE modifying it (unless user provided it as context).
 - After errors, RECOVER: try a different approach, don't give up.
 - If context gets large, use memory_write to persist important findings.
@@ -545,6 +671,7 @@ async function runAgent({
     sessionId,
     message,
     decision,
+    decisionDiff,
     model,
     agentPlus = false,
     workspaceRoot,
@@ -565,11 +692,13 @@ async function runAgent({
         return;
     }
     if (decision && state?.pendingDiff) {
+        setAgentState(state, send, AGENT_STATES.EXECUTING, 'resume_after_approval');
         if (decision === 'approve') {
             const pd = state.pendingDiff;
+            const approvedDiff = decisionDiff || pd.diff;
             let applyResult;
             try {
-                applyResult = await runTool('apply_diff', { filePath: pd.filePath, diff: pd.diff }, { workspaceRoot: state.workspaceRoot, autoMode: true });
+                applyResult = await runTool('apply_diff', { filePath: pd.filePath, diff: approvedDiff }, { workspaceRoot: state.workspaceRoot, autoMode: true });
             } catch (e) {
                 applyResult = { error: String(e) };
             }
@@ -636,7 +765,7 @@ async function runAgent({
         }
 
         let memoryCtx = '';
-        try { memoryCtx = buildMemoryContext(wsRoot); } catch { }
+        try { memoryCtx = buildMemoryContext(wsRoot, message || ''); } catch { }
 
         const checkpointCap = useFullLimits ? 1500 : 1000;
         let checkpointCtx = '';
@@ -673,7 +802,20 @@ async function runAgent({
             stopRequested: false,
             swarmDisabled: false,
             useFullLimits,
-            _agentRunning: false
+            _agentRunning: false,
+            agentState: AGENT_STATES.PLANNING,
+            verification: [],
+            stepTimeoutMs: AGENT_STEP_TIMEOUT_MS || DEFAULT_STEP_TIMEOUT_MS,
+            actionsTakenThisRun: 0,
+            noProgressRecoveryUsed: false,
+            noProgressRecoveries: 0,
+            enforcePlanTracking: shouldEnforcePlanTracking(message),
+            explicitDocsAllowed: userExplicitlyAskedDocs(message),
+            lastProgressActionCount: 0,
+            requiresExternalEvidence: needsExternalEvidence(message),
+            externalEvidenceCount: 0,
+            externalEvidenceNudges: 0,
+            externalEvidenceUnavailable: false
         };
         activeAgents.set(sessionId, state);
         try {
@@ -688,6 +830,18 @@ async function runAgent({
         if (model) state.model = model;
         if (message) {
             state.messages.push({ role: 'user', content: message });
+            if (!state.enforcePlanTracking && shouldEnforcePlanTracking(message)) {
+                state.enforcePlanTracking = true;
+            }
+            if (!state.explicitDocsAllowed && userExplicitlyAskedDocs(message)) {
+                state.explicitDocsAllowed = true;
+            }
+            if (!state.requiresExternalEvidence && needsExternalEvidence(message)) {
+                state.requiresExternalEvidence = true;
+            }
+            state.externalEvidenceCount = 0;
+            state.externalEvidenceNudges = 0;
+            state.externalEvidenceUnavailable = false;
         }
     }
 
@@ -710,9 +864,14 @@ async function runAgent({
 
     // Even if the server passes a high maxSteps, we cap it for fast/non-complex runs.
     // This prevents long tool/open_file loops from delaying the first `final` on simple prompts.
-    const effectiveMaxSteps = state.useFullLimits ? maxSteps : Math.min(maxSteps, 25);
+    const fastPath = !state.useFullLimits && isFastPathEligible(message || '');
+    state.fastPath = fastPath;
+    let effectiveMaxSteps = fastPath
+        ? Math.min(maxSteps, FAST_PATH_MAX_STEPS)
+        : (state.useFullLimits ? maxSteps : Math.min(maxSteps, 25));
 
-    const NO_PROGRESS_LIMIT = 10;  // stop if this many steps in a row with no tool/diff action
+    const NO_PROGRESS_LIMIT = fastPath ? FAST_PATH_NO_PROGRESS_LIMIT : 10;  // stop if this many steps in a row with no tool/diff action
+    setAgentState(state, send, AGENT_STATES.PLANNING, fastPath ? 'fast_path' : 'full_path', { fastPath, maxSteps: effectiveMaxSteps });
 
     const resolvedModel = model || state.model || null;
     const { messages } = state;
@@ -722,12 +881,31 @@ async function runAgent({
     agentStep: for (; state.step < effectiveMaxSteps; state.step++) {
         if (state.stopRequested) {
             saveContextCheckpoint(state, resolvedModel);
+            setAgentState(state, send, AGENT_STATES.BLOCKED, 'stopped_by_user');
             send({ type: 'final', content: 'Agent stopped by user.' });
             state.stopRequested = false;
             return;
         }
         if ((state.consecutiveStepsWithoutAction || 0) >= NO_PROGRESS_LIMIT) {
+            if ((state.noProgressRecoveries || 0) < 3) {
+                state.noProgressRecoveryUsed = true;
+                state.noProgressRecoveries = (state.noProgressRecoveries || 0) + 1;
+                state.consecutiveStepsWithoutAction = 0;
+                // Escalate out of fast-path when model stalls.
+                state.useFullLimits = true;
+                effectiveMaxSteps = Math.max(effectiveMaxSteps, Math.min(maxSteps, 25));
+                const asksFileEdit = /create|write|edit|modify|update|refactor|file|python|js|ts|css|html/i.test(String(message || ''));
+                messages.push({
+                    role: 'user',
+                    content: asksFileEdit
+                        ? 'No progress detected. RECOVER NOW. Next response MUST be action JSON, not thought. Use write_file/replace_in_file/apply_diff for requested file change. Format: {"type":"action","tool":"write_file","args":{"path":"...","content":"..."}}.'
+                        : 'No progress detected. RECOVER NOW. Next response MUST be action JSON, not thought. Use relevant tool (read_file/list_files/run_shell/etc).'
+                });
+                send({ type: 'thought', content: `Recovering from no-progress loop (${state.noProgressRecoveries}/3)...` });
+                continue;
+            }
             saveContextCheckpoint(state, resolvedModel);
+            setAgentState(state, send, AGENT_STATES.BLOCKED, 'no_progress_limit');
             send({ type: 'final', content: 'Stopped: no further actions after several steps. Send a follow-up to continue.' });
             return;
         }
@@ -791,6 +969,7 @@ async function runAgent({
                         || err?.code === 'ERR_CANCELED';
                     if (aborted) {
                         saveContextCheckpoint(state, resolvedModel);
+                        setAgentState(state, send, AGENT_STATES.BLOCKED, 'stopped_by_user');
                         send({ type: 'final', content: 'Agent stopped by user.' });
                         state.stopRequested = false;
                         return;
@@ -804,6 +983,7 @@ async function runAgent({
                         logAgentEvent('llm_transport_retry', `will retry (${state.retryCount}/${MAX_LLM_TRANSPORT_RETRIES - 1})`, { detail: detailsStr.slice(0, 240) });
                         console.warn(`[Agent] LLM call failed (attempt ${state.retryCount}), retrying: ${detailsStr}`);
                         send({ type: 'thought', content: `Retrying (attempt ${state.retryCount + 1})...` });
+                        send({ type: 'retry_event', category: 'transport', code: 'transport_retry', attempt: state.retryCount + 1 });
                         continue llmTransport;
                     }
 
@@ -817,9 +997,11 @@ async function runAgent({
                             role: 'user',
                             content: buildOutputRetryUserMessage(`llm_transport:${detailsStr.slice(0, 160)}`, outAttempt)
                         });
+                        send({ type: 'retry_event', category: 'transport', code: 'transport_output_retry', attempt: outAttempt + 1 });
                         continue outputRetry;
                     }
                     saveContextCheckpoint(state, resolvedModel);
+                    setAgentState(state, send, AGENT_STATES.BLOCKED, 'llm_transport_failure');
                     send({ type: 'final', content: `LLM call failed: ${detailsStr}${hint}` });
                     return;
                 }
@@ -837,10 +1019,12 @@ async function runAgent({
                 logAgentEvent('output_failure', 'empty_response', { step: state.step, attempt: outAttempt + 1 });
                 send({ type: 'thought', content: `Empty model output (attempt ${outAttempt + 1}/${MAX_AGENT_OUTPUT_RETRIES}).` });
                 if (outAttempt < MAX_AGENT_OUTPUT_RETRIES - 1) {
+                    send({ type: 'retry_event', category: 'parse', code: 'empty_response', attempt: outAttempt + 1 });
                     messages.push({ role: 'user', content: buildOutputRetryUserMessage('empty_response', outAttempt) });
                     continue outputRetry;
                 }
                 saveContextCheckpoint(state, resolvedModel);
+                setAgentState(state, send, AGENT_STATES.BLOCKED, 'empty_model_output');
                 send({ type: 'final', content: 'No response from model after multiple attempts.' });
                 return;
             }
@@ -851,10 +1035,12 @@ async function runAgent({
                     logAgentEvent('output_failure', 'invalid_tool_calls', { reason: tv.reason, step: state.step, attempt: outAttempt + 1 });
                     send({ type: 'thought', content: `Invalid tool call (${tv.reason}). Retrying...` });
                     if (outAttempt < MAX_AGENT_OUTPUT_RETRIES - 1) {
+                        send({ type: 'retry_event', category: 'parse', code: 'invalid_tool_call', attempt: outAttempt + 1, reason: tv.reason });
                         messages.push({ role: 'user', content: buildOutputRetryUserMessage(tv.reason, outAttempt) });
                         continue outputRetry;
                     }
                     saveContextCheckpoint(state, resolvedModel);
+                    setAgentState(state, send, AGENT_STATES.BLOCKED, 'invalid_tool_calls');
                     send({ type: 'final', content: `Invalid tool calls after ${MAX_AGENT_OUTPUT_RETRIES} attempts: ${tv.reason}` });
                     return;
                 }
@@ -886,6 +1072,7 @@ async function runAgent({
                             logAgentEvent('output_failure', 'non_json_unrecoverable', { step: state.step, attempt: outAttempt + 1, preview: textResponse.slice(0, 160) });
                             messages.push({ role: 'assistant', content: textResponse });
                             if (outAttempt < MAX_AGENT_OUTPUT_RETRIES - 1) {
+                                send({ type: 'retry_event', category: 'parse', code: 'invalid_json_plain_text', attempt: outAttempt + 1 });
                                 messages.push({ role: 'user', content: buildOutputRetryUserMessage('invalid_json_plain_text', outAttempt) });
                                 continue outputRetry;
                             }
@@ -897,10 +1084,12 @@ async function runAgent({
                         } else {
                             logAgentEvent('output_failure', 'empty_after_parse_attempts', { step: state.step, attempt: outAttempt + 1 });
                             if (outAttempt < MAX_AGENT_OUTPUT_RETRIES - 1) {
+                                send({ type: 'retry_event', category: 'parse', code: 'empty_after_parse', attempt: outAttempt + 1 });
                                 messages.push({ role: 'user', content: buildOutputRetryUserMessage('empty_response', outAttempt) });
                                 continue outputRetry;
                             }
                             saveContextCheckpoint(state, resolvedModel);
+                            setAgentState(state, send, AGENT_STATES.BLOCKED, 'parse_empty_output');
                             send({ type: 'final', content: 'No response from model.' });
                             return;
                         }
@@ -920,10 +1109,12 @@ async function runAgent({
                 logAgentEvent('output_failure', 'parsed_validation_failed', { reason: pv.reason, step: state.step, attempt: outAttempt + 1 });
                 send({ type: 'thought', content: `Response failed validation (${pv.reason}). Retrying...` });
                 if (outAttempt < MAX_AGENT_OUTPUT_RETRIES - 1) {
+                    send({ type: 'retry_event', category: 'parse', code: 'parsed_validation_failed', attempt: outAttempt + 1, reason: pv.reason });
                     messages.push({ role: 'user', content: buildOutputRetryUserMessage(pv.reason, outAttempt) });
                     continue outputRetry;
                 }
                 saveContextCheckpoint(state, resolvedModel);
+                setAgentState(state, send, AGENT_STATES.BLOCKED, 'parsed_validation_failed');
                 send({ type: 'final', content: `Could not get a valid agent response after ${MAX_AGENT_OUTPUT_RETRIES} attempts: ${pv.reason}` });
                 return;
             }
@@ -938,12 +1129,14 @@ async function runAgent({
         if (!usedNativeToolCalls && parsed == null) {
             logAgentEvent('output_failure', 'no_valid_output_after_retries', { step: state.step });
             saveContextCheckpoint(state, resolvedModel);
+            setAgentState(state, send, AGENT_STATES.BLOCKED, 'no_valid_output');
             send({ type: 'final', content: 'Internal error: no valid model output after retries.' });
             return;
         }
 
         if (state.stopRequested) {
             saveContextCheckpoint(state, resolvedModel);
+            setAgentState(state, send, AGENT_STATES.BLOCKED, 'stopped_by_user');
             send({ type: 'final', content: 'Agent stopped by user.' });
             state.stopRequested = false;
             return;
@@ -964,6 +1157,9 @@ async function runAgent({
                 const actionParsed = { type: 'action', tool: fn.name, args: parsedArgs };
 
                 send(actionParsed);
+                setAgentState(state, send, AGENT_STATES.EXECUTING, 'native_tool_call', { tool: fn.name });
+                writeAuditEvent({ kind: 'tool_call', sessionId, tool: fn.name, via: 'native_tool_call' });
+                state.actionsTakenThisRun = (state.actionsTakenThisRun || 0) + 1;
                 messages.push({ role: 'assistant', content: JSON.stringify(actionParsed) });
 
                 const result = await executeToolAction(actionParsed, state, send, messages);
@@ -981,7 +1177,10 @@ async function runAgent({
                 if (taskCount > 0) state.totalTasks = taskCount;
             }
             if (content.includes('PROGRESS:') || content.includes('Completed task')) {
-                state.completedTasks++;
+                if ((state.actionsTakenThisRun || 0) > (state.lastProgressActionCount || 0)) {
+                    state.completedTasks++;
+                    state.lastProgressActionCount = state.actionsTakenThisRun || 0;
+                }
             }
         }
 
@@ -1015,6 +1214,12 @@ async function runAgent({
         }
 
         // Send to UI
+        if (parsed.type === 'final') {
+            const verificationSummary = buildVerificationSummary(state);
+            if (verificationSummary && typeof parsed.content === 'string' && !parsed.content.includes('Verification summary:')) {
+                parsed.content = `${verificationSummary}\n\n${parsed.content}`;
+            }
+        }
         if (parsed.type === 'diff_request') {
             const dr = enrichDiffRequest(parsed);
             send({ ...dr, sessionId });
@@ -1030,10 +1235,47 @@ async function runAgent({
         // Handle FINAL — but only truly stop if no more tasks remain
         if (parsed.type === 'final') {
             state.consecutiveFinals++;
+            const finalText = String(parsed.content || '');
+            const editRequested = /create|write|edit|modify|update|refactor|fix|file|script|code/i.test(String(message || ''));
+            if (editRequested && (state.actionsTakenThisRun || 0) === 0 && state.consecutiveFinals <= 2) {
+                messages.push({
+                    role: 'user',
+                    content: 'You emitted final without taking any tool action for file/code request. Continue and take action now (read_file/list_files then write_file/replace_in_file/apply_diff).'
+                });
+                send({ type: 'thought', content: 'Final without action detected. Continuing with tool execution.' });
+                continue;
+            }
+            if (
+                state.requiresExternalEvidence &&
+                !state.externalEvidenceUnavailable &&
+                (state.externalEvidenceCount || 0) === 0 &&
+                (state.externalEvidenceNudges || 0) < 2
+            ) {
+                state.externalEvidenceNudges = (state.externalEvidenceNudges || 0) + 1;
+                messages.push({
+                    role: 'user',
+                    content: 'This request requires current external evidence. Before final, call mcp_list_tools then mcp_call_tool (or read_url/browser tool), then provide final with source URLs.'
+                });
+                send({ type: 'thought', content: `Need external evidence before final (${state.externalEvidenceNudges}/2).` });
+                continue;
+            }
+            if (
+                state.requiresExternalEvidence &&
+                state.externalEvidenceUnavailable &&
+                looksLikeNoToolRefusal(finalText) &&
+                state.consecutiveFinals <= 2
+            ) {
+                messages.push({
+                    role: 'user',
+                    content: 'MCP/web tools are currently unavailable. Do NOT refuse. Provide the best possible answer from internal knowledge, and clearly note that live verification is unavailable so details may be outdated.'
+                });
+                send({ type: 'thought', content: 'External tools unavailable; forcing best-effort fallback answer.' });
+                continue;
+            }
 
             // If the model emitted final but we know there are more planned tasks,
             // nudge it to continue (up to 2 nudges)
-            if (state.totalTasks > 0 && state.completedTasks < state.totalTasks && state.consecutiveFinals <= 2) {
+            if (state.enforcePlanTracking && state.totalTasks > 0 && state.completedTasks < state.totalTasks && state.consecutiveFinals <= 2) {
                 messages.push({
                     role: 'user',
                     content: `You said you're done, but you've only completed ${state.completedTasks}/${state.totalTasks} planned tasks. Please continue with the remaining tasks. Do NOT emit final until ALL tasks are complete.`
@@ -1044,6 +1286,7 @@ async function runAgent({
 
             // Truly done
             saveContextCheckpoint(state, resolvedModel);
+            setAgentState(state, send, AGENT_STATES.DONE, 'completed');
             try { await autoSaveWithSummary(sessionId, messages, resolvedModel, state.model); } catch { }
             activeAgents.delete(sessionId);
             return;
@@ -1051,7 +1294,9 @@ async function runAgent({
 
         if (parsed.type === 'diff_request') {
             state.consecutiveStepsWithoutAction = 0;
+            state.actionsTakenThisRun = (state.actionsTakenThisRun || 0) + 1;
             state.pendingDiff = parsed;
+            setAgentState(state, send, AGENT_STATES.WAITING_APPROVAL, 'awaiting_user_diff_decision');
             // In Agent+ mode, auto-approve and continue
             if (state.agentPlus) {
                 let applyResult;
@@ -1071,6 +1316,7 @@ async function runAgent({
                     })
                 });
                 send({ type: 'observation', content: { autoApplied: true, success: !applyResult?.error } });
+                setAgentState(state, send, AGENT_STATES.EXECUTING, 'agent_plus_auto_apply');
                 continue;
             }
             // Agent mode: wait for user approval (stream will end, resume on approval)
@@ -1087,6 +1333,8 @@ async function runAgent({
             }
             state.consecutiveFinals = 0;
             state.consecutiveStepsWithoutAction = 0;
+            state.actionsTakenThisRun = (state.actionsTakenThisRun || 0) + 1;
+            setAgentState(state, send, AGENT_STATES.EXECUTING, 'tool_action', { tool: parsed.tool });
             const result = await executeToolAction(parsed, state, send, messages);
             if (result === 'stop') return;
             continue;
@@ -1108,6 +1356,7 @@ async function runAgent({
     // Safety cap reached (no step limit in normal use; this is a fallback to avoid endless runs)
     saveContextCheckpoint(state, resolvedModel);
     try { await autoSaveWithSummary(sessionId, messages, resolvedModel, state.model); } catch { }
+    setAgentState(state, send, AGENT_STATES.BLOCKED, 'safety_cap_reached');
     send({ type: 'final', content: 'Stopped after many steps to avoid long runs. Send a follow-up to continue.' });
     } finally {
         state._agentRunning = false;
@@ -1296,13 +1545,15 @@ async function executeToolAction(parsed, state, send, messages) {
     let result;
     try {
         const isExternalBrowserTool = ['mcp_list_tools', 'mcp_call_tool', 'perform_browser_task'].includes(parsed.tool);
-
-        if (isExternalBrowserTool && !state.agentPlus) {
-            result = { error: 'MCP/browser automation requires Agent+ mode.' };
-            messages.push({ role: 'tool', content: JSON.stringify(result) });
-            send({ type: 'observation', content: result });
+        const targetPath = parsed.args?.path || parsed.args?.filePath;
+        if (targetPath && pathLooksLikeDocs(targetPath) && !state.explicitDocsAllowed) {
+            const msg = 'Documentation file creation/edit is out of scope unless user explicitly requested docs/README/changelog.';
+            messages.push({ role: 'tool', content: JSON.stringify({ type: 'observation', content: msg }) });
+            send({ type: 'observation', content: { error: msg } });
             return 'continue';
         }
+
+        // External MCP/browser tools are now allowed in all modes.
 
         // In Agent mode, file mutations go through diff_request for approval
         // In Agent+ mode, apply directly
@@ -1314,6 +1565,12 @@ async function executeToolAction(parsed, state, send, messages) {
                 const dr = enrichDiffRequest({ type: 'diff_request', filePath: relPath, diff: parsed.args.diff });
                 if (!isMeaningfulDiff(dr.diff)) {
                     const msg = 'Diff contains no effective code changes. Generate a patch with actual line edits before requesting approval.';
+                    messages.push({ role: 'tool', content: JSON.stringify({ type: 'observation', content: msg }) });
+                    send({ type: 'observation', content: { error: msg } });
+                    return 'continue';
+                }
+                if (hasMalformedHunks(dr.diff)) {
+                    const msg = 'Diff contains malformed hunk headers. Regenerate unified diff with valid @@ -old,+new @@ hunks.';
                     messages.push({ role: 'tool', content: JSON.stringify({ type: 'observation', content: msg }) });
                     send({ type: 'observation', content: { error: msg } });
                     return 'continue';
@@ -1332,6 +1589,12 @@ async function executeToolAction(parsed, state, send, messages) {
                 const dr = enrichDiffRequest({ type: 'diff_request', filePath, diff: patch });
                 if (!isMeaningfulDiff(dr.diff)) {
                     const msg = 'No file changes were generated for write_file. Re-check the requested modifications and try again.';
+                    messages.push({ role: 'tool', content: JSON.stringify({ type: 'observation', content: msg }) });
+                    send({ type: 'observation', content: { error: msg } });
+                    return 'continue';
+                }
+                if (hasMalformedHunks(dr.diff)) {
+                    const msg = 'Generated write_file patch has malformed hunks. Recompute the patch with valid unified diff format.';
                     messages.push({ role: 'tool', content: JSON.stringify({ type: 'observation', content: msg }) });
                     send({ type: 'observation', content: { error: msg } });
                     return 'continue';
@@ -1356,6 +1619,12 @@ async function executeToolAction(parsed, state, send, messages) {
                     send({ type: 'observation', content: { error: msg } });
                     return 'continue';
                 }
+                if (hasMalformedHunks(dr.diff)) {
+                    const msg = 'Generated replace patch has malformed hunks. Recalculate with valid unified diff headers.';
+                    messages.push({ role: 'tool', content: JSON.stringify({ type: 'observation', content: msg }) });
+                    send({ type: 'observation', content: { error: msg } });
+                    return 'continue';
+                }
                 send({ ...dr, sessionId: state.sessionId });
                 state.pendingDiff = dr;
                 return 'stop';
@@ -1363,13 +1632,63 @@ async function executeToolAction(parsed, state, send, messages) {
         }
 
         // Execute the tool
-        result = await runTool(parsed.tool, parsed.args || {}, { workspaceRoot: state.workspaceRoot, autoMode: true });
+        const timeoutMs = Number(state?.stepTimeoutMs || DEFAULT_STEP_TIMEOUT_MS);
+        writeAuditEvent({ kind: 'tool_call', sessionId: state.sessionId, tool: parsed.tool, args: parsed.args || {} });
+        result = await withTimeout(
+            runTool(parsed.tool, parsed.args || {}, { workspaceRoot: state.workspaceRoot, autoMode: true }),
+            timeoutMs,
+            parsed.tool || 'tool'
+        );
     } catch (e) {
         result = { error: String(e) };
     }
 
     if (result && typeof result === 'object' && result.error) {
         logAgentEvent('tool_failure', parsed.tool, { error: String(result.error).slice(0, 400) });
+        writeAuditEvent({ kind: 'tool_result', sessionId: state.sessionId, tool: parsed.tool, ok: false, error: String(result.error).slice(0, 400) });
+        send({ type: 'retry_event', category: 'tool', code: 'tool_failure', tool: parsed.tool, reason: String(result.error).slice(0, 180) });
+    } else {
+        writeAuditEvent({ kind: 'tool_result', sessionId: state.sessionId, tool: parsed.tool, ok: true });
+    }
+
+    const evidenceTools = new Set([
+        'mcp_list_tools',
+        'mcp_call_tool',
+        'read_url',
+        'browser_open',
+        'browser_extract',
+        'perform_browser_task'
+    ]);
+    if (evidenceTools.has(String(parsed.tool || '')) && (!result || !(typeof result === 'object' && result.error))) {
+        state.externalEvidenceCount = (state.externalEvidenceCount || 0) + 1;
+        if (parsed.tool === 'mcp_list_tools' || parsed.tool === 'mcp_call_tool') {
+            state.externalEvidenceUnavailable = false;
+        }
+    }
+    if (parsed.tool === 'mcp_list_tools') {
+        const toolsFlat = Array.isArray(result?.tools_flat) ? result.tools_flat : [];
+        const serversObj = result && typeof result === 'object' && result.servers && typeof result.servers === 'object'
+            ? result.servers
+            : null;
+        const serverEntries = serversObj ? Object.values(serversObj) : [];
+        const hasAnyServer = serverEntries.length > 0;
+        const allServersErrored = hasAnyServer && serverEntries.every((s) => s && typeof s === 'object' && s.error);
+        if ((result && typeof result === 'object' && result.error) || toolsFlat.length === 0 || !hasAnyServer || allServersErrored) {
+            state.externalEvidenceUnavailable = true;
+        }
+    } else if (parsed.tool === 'mcp_call_tool' && result && typeof result === 'object' && result.error) {
+        state.externalEvidenceUnavailable = true;
+    }
+
+    if (parsed.tool === 'run_lint' || parsed.tool === 'run_tests') {
+        const detail = result && typeof result === 'object' && result.error
+            ? String(result.error).slice(0, 160)
+            : 'completed';
+        pushVerification(state, {
+            tool: parsed.tool,
+            status: result && typeof result === 'object' && result.error ? 'failed' : 'passed',
+            detail
+        });
     }
 
     const truncatedResult = truncateToolResult(result);

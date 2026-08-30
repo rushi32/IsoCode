@@ -108,12 +108,51 @@ function renderUnifiedDiff(diff) {
   const promptInput = document.getElementById('prompt-input');
   /** @type {HTMLButtonElement | null} */
   const sendBtn = document.getElementById('send-btn');
+  /** @type {HTMLSpanElement | null} */
+  const promptTokenCount = document.getElementById('prompt-token-count');
+  const promptDiagnostics = document.createElement('div');
+  promptDiagnostics.className = 'prompt-diagnostics';
+  if (promptInput && promptInput.parentElement) {
+    const inputWrapper = promptInput.parentElement;
+    if (inputWrapper.parentElement) {
+      inputWrapper.parentElement.insertBefore(promptDiagnostics, inputWrapper.nextSibling);
+    } else {
+      inputWrapper.appendChild(promptDiagnostics);
+    }
+  }
+  let agentStateBadge = null;
+  let heatSummaryBadge = null;
+  /** @type {Record<string, unknown> | null} */
+  let lastHeatSummary = null;
   /** @type {HTMLButtonElement | null} */
   const stopBtn = document.getElementById('stop-btn');
   /** @type {HTMLDivElement | null} */
   const chatHistory = document.getElementById('chat-history');
   /** @type {HTMLDivElement | null} */
   const loadingIndicator = document.getElementById('loading-indicator');
+  agentStateBadge = document.createElement('div');
+  agentStateBadge.className = 'agent-state-badge';
+  agentStateBadge.textContent = 'State: idle';
+  heatSummaryBadge = document.createElement('div');
+  heatSummaryBadge.className = 'heat-summary-badge';
+  heatSummaryBadge.hidden = true;
+  if (loadingIndicator && loadingIndicator.parentElement) {
+    loadingIndicator.parentElement.appendChild(agentStateBadge);
+    loadingIndicator.parentElement.appendChild(heatSummaryBadge);
+  }
+
+  function renderHeatSummary(summary) {
+    if (!heatSummaryBadge || !summary || typeof summary !== 'object') return;
+    const proof = summary.proof === true;
+    const hir = Number(summary.HIR ?? summary.hir ?? 0);
+    const steps = Number(summary.steps ?? 0);
+    const status = String(summary.status || '');
+    const proofLabel = proof ? 'Proof ✓' : (status === 'completed' ? 'Proof pending' : 'Proof ✗');
+    const hirLabel = hir === 0 ? 'HIR 0' : `HIR ${hir}`;
+    heatSummaryBadge.hidden = false;
+    heatSummaryBadge.className = `heat-summary-badge ${proof ? 'heat-summary-ok' : 'heat-summary-fail'}`;
+    heatSummaryBadge.textContent = `${proofLabel} · ${hirLabel} · ${steps} steps · ${status || 'done'}`;
+  }
   /** @type {HTMLDivElement | null} */
   const modeSwitch = document.getElementById('agent-mode-switch');
   /** @type {NodeListOf<HTMLButtonElement>} */
@@ -204,6 +243,9 @@ function renderUnifiedDiff(diff) {
 
   /** First-run panel: dismissed permanently via "Don't show again". */
   let onboardingDismissed = state.onboardingDismissed === true;
+  let onboardingAutoTestPending = false;
+  let onboardingReadyDismissTimer = null;
+  let recommendedPullModel = 'qwen2.5-coder:7b';
   /** From extension: embedded server vs external URL. */
   let useEmbeddedServerInfo = state.useEmbeddedServerInfo !== false;
 
@@ -212,6 +254,7 @@ function renderUnifiedDiff(diff) {
   let pendingPermissionEl = null;
   let autocompleteIndex = -1;
   let autocompleteItems = [];
+  let stopRequestedLocal = false;
 
   // Optional helpers from other files
   const ArtifactManager = window.ArtifactManager;
@@ -257,6 +300,49 @@ function renderUnifiedDiff(diff) {
     if (isLoading) scrollChatToBottom();
   }
 
+  function estimatePromptTokens(text, modelId) {
+    const s = String(text || '');
+    if (!s.trim()) return { tokens: 0, mode: 'fallback' };
+    const model = String(modelId || '').toLowerCase();
+    let charsPerToken = 3.5;
+    if (/gpt|o1|o3|o4|claude/.test(model)) charsPerToken = 3.8;
+    else if (/qwen|llama|mistral|deepseek|gemma|phi|glm/.test(model)) charsPerToken = 3.2;
+    const fallback = Math.max(1, Math.ceil(s.length / charsPerToken));
+    const exactLike = s.split(/\s+|(?=[{}()[\],.:;])/).filter(Boolean).length;
+    if (s.length <= 220) {
+      return { tokens: Math.max(1, exactLike), mode: 'exact' };
+    }
+    return { tokens: fallback, mode: 'fallback' };
+  }
+
+  function getPromptDiagnostics(text) {
+    const t = String(text || '').trim();
+    if (!t) return '';
+    if (t.length < 12) return 'Prompt is very short; add goal/context for better results.';
+    if (/(fix|update|change|refactor|optimize)/i.test(t) && !(/[\\/].+\.\w+|`[^`]+`|\.js|\.ts|\.py|\.css|\.html/i.test(t))) {
+      return 'Include file path(s) or code context to reduce retries.';
+    }
+    if (/test|verify/i.test(t) && !/npm test|pytest|jest|vitest|cargo test/i.test(t)) {
+      return 'Consider adding an explicit test command for verification.';
+    }
+    return '';
+  }
+
+  function updatePromptTokenCount() {
+    if (!promptTokenCount || !promptInput) return;
+    const currentModel = modelSelect ? modelSelect.value : '';
+    const est = estimatePromptTokens(promptInput.value || '', currentModel);
+    const n = est.tokens || 0;
+    const responseBudget = Math.max(64, Math.min(2048, Math.floor(n * 1.4)));
+    promptTokenCount.textContent = `${n} tokens (${est.mode === 'exact' ? 'exact' : 'fallback'}) • resp~${responseBudget}`;
+    promptTokenCount.style.opacity = n > 0 ? '0.85' : '0.55';
+    if (promptDiagnostics) {
+      const diag = getPromptDiagnostics(promptInput.value || '');
+      promptDiagnostics.textContent = diag || '';
+      promptDiagnostics.style.display = diag ? 'block' : 'none';
+    }
+  }
+
   function persistState() {
     vscode.setState({
       contextBlobs,
@@ -286,6 +372,62 @@ function renderUnifiedDiff(diff) {
     onboardingWelcomeEl = null;
   }
 
+  function showSemanticStatusWarning(status) {
+    if (!status || status.enabled !== false) return;
+    const reason = String(status.reason || status.fetchError || 'Semantic search unavailable');
+    const abi = status.abiMismatch === true;
+    const hint = abi
+      ? 'Run <code>npm rebuild better-sqlite3</code> in the IsoCode server directory for your Node.js version.'
+      : 'Keyword search still works; install or rebuild <code>better-sqlite3</code> to enable semantic codebase search.';
+    const html =
+      '<strong>Semantic search disabled.</strong> ' +
+      escapeHtml(reason) +
+      '<br><span class="onboarding-sub">' +
+      hint +
+      '</span>';
+
+    if (onboardingWelcomeEl && !onboardingDismissed) {
+      let banner = onboardingWelcomeEl.querySelector('#onboarding-semantic-warn');
+      if (!banner) {
+        banner = document.createElement('div');
+        banner.id = 'onboarding-semantic-warn';
+        banner.className = 'onboarding-status onboarding-status-warn';
+        banner.setAttribute('role', 'status');
+        const card = onboardingWelcomeEl.querySelector('.onboarding-card');
+        const statusEl = onboardingWelcomeEl.querySelector('#onboarding-status');
+        if (card && statusEl) {
+          statusEl.insertAdjacentElement('afterend', banner);
+        } else if (card) {
+          card.insertBefore(banner, card.firstChild);
+        }
+      }
+      banner.innerHTML = html;
+      return;
+    }
+
+    if (!chatHistory) return;
+    if (document.getElementById('iso-semantic-warn-banner')) return;
+    const div = document.createElement('div');
+    div.id = 'iso-semantic-warn-banner';
+    div.className = 'message system-message semantic-warn-banner';
+    div.innerHTML =
+      '<div class="message-content onboarding-status-warn" style="font-size: 0.85rem;">' +
+      html +
+      '</div>';
+    chatHistory.insertBefore(div, chatHistory.firstChild);
+  }
+
+  function ensureOnboardingVisible() {
+    if (!chatHistory) return;
+    if (onboardingDismissed) {
+      onboardingDismissed = false;
+      persistState();
+    }
+    if (!onboardingWelcomeEl) {
+      renderOnboardingWelcome();
+    }
+  }
+
   function renderOnboardingWelcome() {
     if (!chatHistory || onboardingDismissed) return;
     removeOnboardingWelcome();
@@ -297,20 +439,22 @@ function renderUnifiedDiff(diff) {
       '<h2 class="onboarding-title">Welcome to IsoCode</h2>' +
       '<p class="onboarding-lead" id="onboarding-lead"></p>' +
       '<div id="onboarding-status" class="onboarding-status onboarding-status-pending" role="status">Checking connection…</div>' +
+      '<div id="onboarding-readiness" class="onboarding-readiness"></div>' +
       '<div id="onboarding-ollama-cli" class="onboarding-meta" role="status"></div>' +
       '<div id="onboarding-install-guide" class="onboarding-install-guide hidden"></div>' +
       '<div id="onboarding-models-hint" class="onboarding-models-hint"></div>' +
       '<ol class="onboarding-steps">' +
-      '<li><strong>Ollama</strong> — <span class="onboarding-link-wrap"></span>' +
-      '<span class="onboarding-sub">After install, pull a coding model, e.g. <code>ollama pull qwen2.5-coder:7b</code>. Browse models: <span class="onboarding-link-wrap2"></span></span></li>' +
-      '<li><strong>LM Studio</strong> — <span class="onboarding-link-wrap3"></span>' +
-      '<span class="onboarding-sub">Load a model and start the local server (port 1234). Set API base to <code>http://localhost:1234/v1</code> in settings.</span></li>' +
-      '<li><strong>IsoCode settings</strong> — Use the gear button for provider, API base, and optional paid API key (stored securely).</li>' +
+      '<li id="onboarding-step-1"><strong>Install Ollama 0.33+</strong> — <span class="onboarding-link-wrap"></span>' +
+      '<span class="onboarding-sub">Download and run the installer. Restart VS Code if PATH was updated.</span></li>' +
+      '<li id="onboarding-step-2"><strong>Pull a coding model</strong> — click <em>Get started model</em> below (<code>qwen2.5-coder:7b</code>, ~5 GB).</li>' +
+      '<li id="onboarding-step-3"><strong>Test &amp; chat</strong> — Agent mode runs automatically with Anvil Heat (Proof + HIR badge). No npm start, no config file.</li>' +
       '</ol>' +
+      '<details class="onboarding-advanced"><summary>Advanced: LM Studio or remote API</summary>' +
+      '<p class="onboarding-sub">Set provider and API base in settings (gear). MCP and semantic search are optional.</p></details>' +
       '<p class="onboarding-caption" id="onboarding-caption"></p>' +
       '<div class="onboarding-actions">' +
-      '<button type="button" id="onboarding-pull-btn" class="md-button-outlined">Pull recommended model</button>' +
-      '<button type="button" id="onboarding-test-btn" class="md-button-filled">Test connection</button>' +
+      '<button type="button" id="onboarding-pull-btn" class="md-button-filled">Get started model</button>' +
+      '<button type="button" id="onboarding-test-btn" class="md-button-outlined">Test connection</button>' +
       '<button type="button" id="onboarding-settings-btn" class="md-button-outlined">Open settings</button>' +
       '<button type="button" id="onboarding-dismiss-btn" class="md-button-outlined">Don’t show again</button>' +
       '</div>' +
@@ -319,8 +463,8 @@ function renderUnifiedDiff(diff) {
     const lead = wrap.querySelector('#onboarding-lead');
     if (lead) {
       lead.textContent = useEmbeddedServerInfo
-        ? 'The agent server starts with this extension—no separate terminal or npm start required. You still need a local LLM (Ollama or LM Studio) or a configured API.'
-        : 'Using an external IsoCode server: set isocode.serverUrl and ensure that process is running. Configure your LLM provider in settings.';
+        ? 'Server and Anvil kernel are bundled — no npm start or config files. Install Ollama, pull one model, and chat in Agent mode.'
+        : 'Using an external server (isocode.serverUrl). Configure LLM provider in settings.';
     }
 
     const w1 = wrap.querySelector('.onboarding-link-wrap');
@@ -351,7 +495,6 @@ function renderUnifiedDiff(diff) {
       w3.appendChild(b);
     }
 
-    let recommendedPullModel = 'qwen2.5-coder:7b';
     const pullBtn = wrap.querySelector('#onboarding-pull-btn');
     if (pullBtn) {
       pullBtn.onclick = () => {
@@ -386,12 +529,73 @@ function renderUnifiedDiff(diff) {
       dismissBtn.onclick = () => {
         onboardingDismissed = true;
         persistState();
+        vscode.postMessage({ type: 'onboarding-dismissed' });
         removeOnboardingWelcome();
       };
     }
 
     chatHistory.insertBefore(wrap, chatHistory.firstChild);
     onboardingWelcomeEl = wrap;
+  }
+
+  function dismissOnboardingWhenReady(reason) {
+    if (onboardingDismissed || !onboardingWelcomeEl) return;
+    if (onboardingReadyDismissTimer) clearTimeout(onboardingReadyDismissTimer);
+    const st = onboardingWelcomeEl.querySelector('#onboarding-status');
+    if (st) {
+      st.className = 'onboarding-status onboarding-status-ok';
+      st.textContent = reason || 'Ready to chat in Agent mode.';
+    }
+    onboardingReadyDismissTimer = setTimeout(function () {
+      onboardingDismissed = true;
+      persistState();
+      vscode.postMessage({ type: 'onboarding-dismissed' });
+      removeOnboardingWelcome();
+      onboardingReadyDismissTimer = null;
+    }, 3500);
+  }
+
+  function scheduleOnboardingAutoTest() {
+    if (onboardingDismissed || onboardingAutoTestPending) return;
+    onboardingAutoTestPending = true;
+    setTimeout(function () {
+      vscode.postMessage({ type: 'test-connection' });
+      onboardingAutoTestPending = false;
+    }, 400);
+  }
+
+  function renderOnboardingReadiness(data) {
+    if (!onboardingWelcomeEl || onboardingDismissed) return;
+    const el = onboardingWelcomeEl.querySelector('#onboarding-readiness');
+    if (!el) return;
+    const r = data.readiness || {};
+    const step = Number(r.step || 1);
+    for (let i = 1; i <= 3; i++) {
+      const li = onboardingWelcomeEl.querySelector('#onboarding-step-' + i);
+      if (!li) continue;
+      li.classList.remove('onboarding-step-done', 'onboarding-step-active');
+      if (i < step) li.classList.add('onboarding-step-done');
+      else if (i === step) li.classList.add('onboarding-step-active');
+    }
+    const ver = data.ollamaVersionOk;
+    let extra = '';
+    if (ver && ver.ok === false && ver.reason === 'too_old') {
+      extra =
+        ' <span class="onboarding-warn">Ollama ' +
+        escapeHtml(String(data.ollamaCli?.version || '')) +
+        ' is too old — upgrade to ' +
+        escapeHtml(ver.minVersion || '0.33.0') +
+        '+ for Agent mode.</span>';
+    }
+    el.innerHTML =
+      '<span class="onboarding-readiness-label">Setup step ' +
+      step +
+      '/3</span> — ' +
+      escapeHtml(r.message || '') +
+      extra;
+    if (r.ready === true) {
+      scheduleOnboardingAutoTest();
+    }
   }
 
   function applyOnboardingStatusPayload(data) {
@@ -439,7 +643,9 @@ function renderUnifiedDiff(diff) {
     }
     const modelsHint = onboardingWelcomeEl.querySelector('#onboarding-models-hint');
     const pullBtn = onboardingWelcomeEl.querySelector('#onboarding-pull-btn');
-    const rec = data.recommendedModel || 'qwen2.5-coder:7b';
+    const rec = data.recommendedModel || data.suggestedModel || 'qwen2.5-coder:7b';
+    recommendedPullModel = rec;
+    renderOnboardingReadiness(data);
     if (pullBtn) {
       if (!isOllamaProvider) {
         pullBtn.style.display = 'none';
@@ -548,6 +754,9 @@ function renderUnifiedDiff(diff) {
         msg += ' You can start chatting.';
       }
       st.textContent = msg;
+      if (sample && sample.ok === true && payload.onboarding?.readiness?.ready === true) {
+        dismissOnboardingWhenReady('All set — Agent mode ready (Proof + HIR). Starting chat…');
+      }
     } else {
       st.className = 'onboarding-status onboarding-status-err';
       st.textContent =
@@ -608,7 +817,18 @@ function renderUnifiedDiff(diff) {
     persistState();
   }
 
-  function getModeFlags() {
+  function getModeFlags(promptText = '') {
+    const text = String(promptText || '').trim().toLowerCase();
+    const realtimeFactQuery =
+      /\b(latest|current|today|newest|up[-\s]?to[-\s]?date|release|version|pricing|news)\b/.test(text) &&
+      /\b(openai|anthropic|google|gemini|claude|gpt|model|api|sdk)\b/.test(text);
+    const explicitWebToolIntent =
+      /\b(web\s*search|search\s+web|browse|look\s+up|check\s+online|chromedevtools|chrome\s*devtools|mcp)\b/.test(text);
+    if (currentMode === 'chat') {
+      // Chat stays single-response by default. Enable tool/MCP run only when explicit.
+      const explicitToolMode = /^\/(tool|tools|mcp|agentic)\b/.test(text);
+      return { autoMode: explicitToolMode || realtimeFactQuery || explicitWebToolIntent, agentPlus: false };
+    }
     const autoMode = currentMode === 'agent' || currentMode === 'agent_plus';
     const agentPlus = currentMode === 'agent_plus';
     return { autoMode, agentPlus };
@@ -1003,6 +1223,7 @@ function renderUnifiedDiff(diff) {
     if (!raw) return;
 
     removeOnboardingWelcome();
+    stopRequestedLocal = false;
 
     // Built-in slash commands (handled before workflow commands)
     if (raw.startsWith('/')) {
@@ -1011,12 +1232,14 @@ function renderUnifiedDiff(diff) {
       if (cmd === '/compact') {
         vscode.postMessage({ type: 'compact', sessionId: getSessionId() });
         promptInput.value = '';
+        updatePromptTokenCount();
         renderAgentMessage('Compacting conversation context...');
         return;
       }
       if (cmd === '/sessions' || cmd === '/history') {
         vscode.postMessage({ type: 'get-sessions' });
         promptInput.value = '';
+        updatePromptTokenCount();
         return;
       }
       if (cmd === '/help') {
@@ -1027,6 +1250,8 @@ function renderUnifiedDiff(diff) {
           '- `/compact` — Compress context (frees token space)\n' +
           '- `/grasp` — Build a context handoff summary for the currently selected model (useful after switching from paid API to local model)\n' +
           '- `/sessions` — List conversation history\n' +
+          '- `/tools` — Show available tools/capabilities\n' +
+          '- `/skills` — Show workflow/skill capabilities\n' +
           '- `/clear` — Clear chat display\n\n' +
           '**Modes:**\n' +
           '- **Chat** — Direct Q&A with streaming. No tools, no file edits. Fast answers.\n' +
@@ -1049,6 +1274,66 @@ function renderUnifiedDiff(diff) {
           '- Create `.isocode/rules.md` for project-specific instructions'
         );
         promptInput.value = '';
+        updatePromptTokenCount();
+        return;
+      }
+      if (cmd === '/tools' || cmd === '/skills') {
+        vscode.postMessage({ type: 'get-capabilities' });
+        promptInput.value = '';
+        updatePromptTokenCount();
+        return;
+      }
+      if (cmd === '/mcp' || cmd === '/tool' || cmd === '/agentic') {
+        if (/^\/mcp\s+list\s+tools?$/i.test(raw)) {
+          vscode.postMessage({ type: 'mcp-list-tools' });
+          promptInput.value = '';
+          updatePromptTokenCount();
+          return;
+        }
+        const userRow = createMessageRow('user', raw);
+        if (userRow && userRow.bubble) {
+          const inlineRetry = document.createElement('button');
+          inlineRetry.className = 'retry-inline-btn';
+          inlineRetry.textContent = 'Retry';
+          inlineRetry.onclick = () => {
+            lastFullPrompt = raw;
+            lastAskOptions = { autoMode: true, agentPlus: false, model: modelSelect ? modelSelect.value : undefined };
+            isRetryResponse = true;
+            retryLastQuery();
+          };
+          userRow.bubble.appendChild(inlineRetry);
+        }
+        if (conversationManager) conversationManager.addMessage('user', raw);
+        const selectedModel = modelSelect ? modelSelect.value : undefined;
+        lastUserMessage = raw;
+        lastFullPrompt = raw;
+        lastAskOptions = { autoMode: true, agentPlus: false, model: selectedModel };
+        setLoading(true, 'Running tools...');
+        vscode.postMessage({
+          type: 'ask',
+          value: raw,
+          autoMode: true,
+          agentPlus: false,
+          model: selectedModel,
+          contextBlobs: contextBlobs,
+          sessionId: getSessionId(),
+        });
+        promptInput.value = '';
+        updatePromptTokenCount();
+        persistState();
+        if (typeof updateRetryButton === 'function') updateRetryButton();
+        return;
+      }
+      if (cmd === '/mcp_list_tools') {
+        vscode.postMessage({ type: 'mcp-list-tools' });
+        promptInput.value = '';
+        updatePromptTokenCount();
+        return;
+      }
+      if (cmd === '/setup' || cmd === '/onboarding') {
+        ensureOnboardingVisible();
+        promptInput.value = '';
+        updatePromptTokenCount();
         return;
       }
       if (cmd === '/grasp') {
@@ -1080,11 +1365,13 @@ function renderUnifiedDiff(diff) {
           sessionId: getSessionId(),
         });
         promptInput.value = '';
+        updatePromptTokenCount();
         return;
       }
       if (cmd === '/clear') {
         if (chatHistory) chatHistory.innerHTML = '';
         promptInput.value = '';
+        updatePromptTokenCount();
         if (!onboardingDismissed) renderOnboardingWelcome();
         return;
       }
@@ -1095,6 +1382,7 @@ function renderUnifiedDiff(diff) {
         if (conversationManager) conversationManager.createConversation();
         if (chatHistory) chatHistory.innerHTML = '';
         promptInput.value = '';
+        updatePromptTokenCount();
         if (!onboardingDismissed) renderOnboardingWelcome();
         return;
       }
@@ -1148,11 +1436,13 @@ function renderUnifiedDiff(diff) {
               sessionId: getSessionId(),
             });
             promptInput.value = '';
+            updatePromptTokenCount();
             persistState();
             if (typeof updateRetryButton === 'function') updateRetryButton();
             return;
           }
           promptInput.value = '';
+          updatePromptTokenCount();
           return;
         }
       }
@@ -1165,7 +1455,7 @@ function renderUnifiedDiff(diff) {
       inlineRetry.textContent = 'Retry';
       inlineRetry.onclick = () => {
         lastFullPrompt = raw;
-        lastAskOptions = { ...getModeFlags(), model: modelSelect ? modelSelect.value : undefined };
+        lastAskOptions = { ...getModeFlags(raw), model: modelSelect ? modelSelect.value : undefined };
         isRetryResponse = true;
         retryLastQuery();
       };
@@ -1176,7 +1466,7 @@ function renderUnifiedDiff(diff) {
     const finalPrompt = raw;
     maybeAutoSnapshotBeforeLimit(finalPrompt);
 
-    const { autoMode, agentPlus } = getModeFlags();
+    const { autoMode, agentPlus } = getModeFlags(finalPrompt);
     const selectedModel = modelSelect ? modelSelect.value : undefined;
     console.log('[Frontend] Sending prompt with model:', selectedModel);
 
@@ -1197,6 +1487,7 @@ function renderUnifiedDiff(diff) {
     });
 
     promptInput.value = '';
+    updatePromptTokenCount();
     persistState();
     if (typeof updateRetryButton === 'function') updateRetryButton();
   }
@@ -1326,7 +1617,7 @@ function renderUnifiedDiff(diff) {
       return;
     }
     vscode.postMessage({
-      type: 'read-file-context',
+      type: item.kind === 'folder' ? 'read-folder-context' : 'read-file-context',
       value: item.path,
     });
     autocompleteOverlay.classList.add('hidden');
@@ -1387,6 +1678,33 @@ function renderUnifiedDiff(diff) {
     if (line.startsWith('-')) return { type: 'del', text: line };
     return { type: 'ctx', text: line };
   });
+  }
+
+  function splitDiffIntoHunks(diff) {
+    const lines = String(diff || '').split('\n');
+    const header = [];
+    const hunks = [];
+    let current = null;
+    lines.forEach((line) => {
+      if (line.startsWith('@@')) {
+        if (current) hunks.push(current);
+        current = { header: line, lines: [line] };
+        return;
+      }
+      if (!current) {
+        header.push(line);
+      } else {
+        current.lines.push(line);
+      }
+    });
+    if (current) hunks.push(current);
+    return { header, hunks };
+  }
+
+  function composeDiffFromHunks(header, hunks, selected) {
+    const picked = hunks.filter((_, i) => selected.has(i));
+    if (picked.length === 0) return '';
+    return [...header, ...picked.flatMap((h) => h.lines)].join('\n');
   }
 
   function normalizeDiffMeta(msg) {
@@ -1456,6 +1774,8 @@ function renderUnifiedDiff(diff) {
   diffContainer.className = 'diff-container';
 
   const parsed = parseUnifiedDiff(msg.diff);
+  const hunkData = splitDiffIntoHunks(msg.diff);
+  const selectedHunks = new Set(hunkData.hunks.map((_, i) => i));
 
   let changedLines = 0;
   parsed.forEach(l => {
@@ -1467,6 +1787,27 @@ function renderUnifiedDiff(diff) {
   });
 
   bubble.appendChild(diffContainer);
+  if (hunkData.hunks.length > 0) {
+    const hunkRow = document.createElement('div');
+    hunkRow.className = 'diff-hunk-row';
+    hunkData.hunks.forEach((h, idx) => {
+      const btn = document.createElement('button');
+      btn.className = 'diff-hunk-btn active';
+      btn.textContent = `Hunk ${idx + 1}`;
+      btn.title = h.header;
+      btn.onclick = () => {
+        if (selectedHunks.has(idx)) {
+          selectedHunks.delete(idx);
+          btn.classList.remove('active');
+        } else {
+          selectedHunks.add(idx);
+          btn.classList.add('active');
+        }
+      };
+      hunkRow.appendChild(btn);
+    });
+    bubble.appendChild(hunkRow);
+  }
   if (changedLines === 0) {
     const hint = document.createElement('div');
     hint.className = 'diff-nochange-hint';
@@ -1496,13 +1837,20 @@ function renderUnifiedDiff(diff) {
   approve.className = 'diff-btn-apply';
   approve.textContent = 'Apply';
   approve.onclick = () => {
+    const partialDiff = hunkData.hunks.length > 0
+      ? composeDiffFromHunks(hunkData.header, hunkData.hunks, selectedHunks)
+      : msg.diff;
+    if (!partialDiff.trim()) {
+      finalizeDecision('No hunks selected. Select at least one hunk to apply.');
+      return;
+    }
     finalizeDecision('Applied. Waiting for next agent step...');
     vscode.postMessage({
       type: 'agent-decision',
       decision: 'approve',
       sessionId: msg.sessionId,
       filePath: msg.filePath,
-      diff: msg.diff
+      diff: partialDiff
     });
   };
 
@@ -1539,6 +1887,42 @@ function renderUnifiedDiff(diff) {
 
   actions.appendChild(viewBtn);
   actions.appendChild(approve);
+  const rejectSelected = document.createElement('button');
+  rejectSelected.className = 'diff-btn-view';
+  rejectSelected.textContent = 'Reject Selected Hunks';
+  rejectSelected.onclick = () => {
+    if (hunkData.hunks.length === 0) {
+      finalizeDecision('No hunk metadata. Rejecting full diff.');
+      vscode.postMessage({
+        type: 'agent-decision',
+        decision: 'reject',
+        sessionId: msg.sessionId,
+        filePath: msg.filePath
+      });
+      return;
+    }
+    const keep = new Set(hunkData.hunks.map((_, idx) => idx).filter((idx) => !selectedHunks.has(idx)));
+    const regenDiff = composeDiffFromHunks(hunkData.header, hunkData.hunks, keep);
+    if (!regenDiff.trim()) {
+      finalizeDecision('All hunks rejected. Asking agent to regenerate...');
+      vscode.postMessage({
+        type: 'agent-decision',
+        decision: 'reject',
+        sessionId: msg.sessionId,
+        filePath: msg.filePath
+      });
+      return;
+    }
+    finalizeDecision('Applied unselected hunks only.');
+    vscode.postMessage({
+      type: 'agent-decision',
+      decision: 'approve',
+      sessionId: msg.sessionId,
+      filePath: msg.filePath,
+      diff: regenDiff
+    });
+  };
+  actions.appendChild(rejectSelected);
   actions.appendChild(reject);
   actions.appendChild(applyAll);
   bubble.appendChild(actions);
@@ -1561,6 +1945,7 @@ function renderUnifiedDiff(diff) {
   }
   if (stopBtn) {
     stopBtn.addEventListener('click', () => {
+      stopRequestedLocal = true;
       vscode.postMessage({ type: 'stop-agent', sessionId: getSessionId() });
       setLoading(false, '');
     });
@@ -1590,7 +1975,9 @@ function renderUnifiedDiff(diff) {
         if (handleCommandAutocomplete()) return;
         handleAtAutocomplete();
       }
+      updatePromptTokenCount();
     });
+    promptInput.addEventListener('input', updatePromptTokenCount);
   } else {
     console.error('[IsoCode] prompt input not found');
   }
@@ -1608,6 +1995,7 @@ function renderUnifiedDiff(diff) {
         });
       }
       previousModel = newModel;
+      updatePromptTokenCount();
       persistState();
     });
   }
@@ -1745,13 +2133,21 @@ function renderUnifiedDiff(diff) {
   window.addEventListener('message', (event) => {
     const message = event.data;
     if (!message || typeof message !== 'object') return;
+    if (
+      stopRequestedLocal &&
+      ['thought', 'action', 'observation', 'agent_state', 'retry_event'].includes(String(message.type || ''))
+    ) {
+      return;
+    }
     if (message.type === 'diff_request' && message.filePath) {
+      stopRequestedLocal = false;
       setLoading(false, '');
       renderDiffApproval(message);
       vscode.postMessage({ type: 'preview-diff', filePath: message.filePath, diff: message.diff });
       return;
     }
     if (message && message.type === 'final' && message.content != null) {
+      stopRequestedLocal = false;
       setLoading(false);
       renderAgentMessage(String(message.content));
       if (conversationManager) conversationManager.addMessage('assistant', message.content);
@@ -1760,6 +2156,7 @@ function renderUnifiedDiff(diff) {
     }
     switch (message.type) {
       case 'thought': {
+        if (agentStateBadge) agentStateBadge.textContent = 'State: planning';
         setLoading(true, 'Thinking...');
         if (message.content && chatHistory) {
           const text = String(message.content).slice(0, 150);
@@ -1793,6 +2190,7 @@ function renderUnifiedDiff(diff) {
         break;
       }
       case 'action': {
+        if (agentStateBadge) agentStateBadge.textContent = 'State: executing';
         lastThoughtKey = ''; // new action = allow next thought to show even if similar
         const toolName = message.tool || 'tool';
         const toolLabels = {
@@ -1852,6 +2250,31 @@ function renderUnifiedDiff(diff) {
         }
         break;
       }
+      case 'heat_summary': {
+        lastHeatSummary = message;
+        renderHeatSummary(message);
+        if (agentStateBadge) {
+          agentStateBadge.textContent = message.proof === true ? 'State: verified' : 'State: finished';
+        }
+        break;
+      }
+      case 'agent_state': {
+        if (agentStateBadge) {
+          const stateLabel = String(message.state || 'unknown').replace(/_/g, ' ');
+          agentStateBadge.textContent = `State: ${stateLabel}`;
+        }
+        break;
+      }
+      case 'retry_event': {
+        if (message?.category && chatHistory) {
+          const body = getOrCreateStepsGroup();
+          const div = document.createElement('div');
+          div.className = 'thought-activity';
+          div.innerHTML = `<span class="step-kind">RETRY</span> <span class="thought-text">${escapeHtml(String(message.category))}: ${escapeHtml(String(message.code || 'retry'))}</span>`;
+          body.appendChild(div);
+        }
+        break;
+      }
       case 'addResponse': {
         setLoading(false);
         const text = message.value || '';
@@ -1898,12 +2321,22 @@ function renderUnifiedDiff(diff) {
         break;
       }
       case 'sidebar-opened': {
-        // New chat: context = only files currently open in editor
+        // Keep current conversation when sidebar regains focus.
         const openFiles = message.openEditorFiles || [];
-        contextBlobs = openFiles.map((f) => ({ name: f.name || f.path, path: f.path, content: f.content || '' }));
-        if (chatHistory) chatHistory.innerHTML = '';
-        if (conversationManager && typeof conversationManager.createConversation === 'function') {
-          conversationManager.createConversation();
+        if ((!contextBlobs || contextBlobs.length === 0) && Array.isArray(openFiles) && openFiles.length > 0) {
+          contextBlobs = openFiles.map((f) => ({ name: f.name || f.path, path: f.path, content: f.content || '' }));
+        }
+        const currentConv = conversationManager && typeof conversationManager.getCurrentConversation === 'function'
+          ? conversationManager.getCurrentConversation()
+          : null;
+        const existingMessages = Array.isArray(currentConv?.messages) ? currentConv.messages : [];
+        if (existingMessages.length > 0) {
+          renderChatFromMessages(existingMessages);
+        } else if (chatHistory) {
+          chatHistory.innerHTML = '';
+          if (conversationManager && typeof conversationManager.createConversation === 'function' && !currentConv) {
+            conversationManager.createConversation();
+          }
         }
         renderContextChips();
         persistState();
@@ -1950,6 +2383,27 @@ function renderUnifiedDiff(diff) {
           html += `- \`${s.sessionId}\` — ${s.messageCount} msgs — ${s.preview || '(no preview)'}\n`;
         }
         renderAgentMessage(html);
+        break;
+      }
+      case 'capabilities': {
+        const v = message.value || {};
+        const tools = Array.isArray(v.tools) ? v.tools : [];
+        const modes = v.modes || {};
+        const skills = Array.isArray(v.skills) ? v.skills : [];
+        const mcp = Array.isArray(v.mcpServers) ? v.mcpServers : [];
+        let out = '**Capabilities**\n\n';
+        out += `- Modes: Chat tools=${modes.chatTools ? 'on' : 'off'}, Agent tools=${modes.agentTools ? 'on' : 'off'}, Agent+ tools=${modes.agentPlusTools ? 'on' : 'off'}\n`;
+        out += `- MCP servers: ${mcp.length ? mcp.join(', ') : '(none configured)'}\n\n`;
+        out += '**Skills / Workflows**\n';
+        if (skills.length) out += skills.map((s) => `- ${s}`).join('\n') + '\n\n';
+        else out += '- fix\n- refactor\n- optimize\n\n';
+        out += '**Top Tools**\n';
+        if (tools.length) {
+          out += tools.slice(0, 30).map((t) => `- \`${t.name}\` — ${t.description || ''}`).join('\n');
+        } else {
+          out += '- (tool list unavailable)';
+        }
+        renderAgentMessage(out);
         break;
       }
       case 'stream-chunk': {
@@ -2014,6 +2468,7 @@ function renderUnifiedDiff(diff) {
         const h = message.value || {};
         currentProvider = String(h.provider || currentProvider || '').toLowerCase();
         persistState();
+        if (!h.ok) ensureOnboardingVisible();
         updateOnboardingFromHealth(h);
         if (!h.ok && chatHistory && onboardingDismissed) {
           const provider = h.provider || 'LLM';
@@ -2044,12 +2499,49 @@ function renderUnifiedDiff(diff) {
         }
         break;
       }
+      case 'onboarding-visibility': {
+        const v = message.value || {};
+        if (v.shouldShow === true) {
+          onboardingDismissed = false;
+          persistState();
+          renderOnboardingWelcome();
+        }
+        break;
+      }
       case 'connection-test-result': {
         updateConnectionTestResult(message.value || {});
         break;
       }
+      case 'semantic-status-warning': {
+        showSemanticStatusWarning(message.value || {});
+        break;
+      }
       case 'onboarding-status': {
-        applyOnboardingStatusPayload(message.value || {});
+        const data = message.value || {};
+        const models = Array.isArray(data.models) ? data.models : [];
+        const provider = String(data.provider || '').toLowerCase();
+        const cliMissing = provider === 'ollama' && data?.ollamaCli?.installed === false;
+        if (data.fetchError || cliMissing || models.length === 0) {
+          ensureOnboardingVisible();
+        }
+        applyOnboardingStatusPayload(data);
+        if (data.readiness && data.readiness.ready === true && !onboardingAutoTestPending) {
+          scheduleOnboardingAutoTest();
+        }
+        if (data.suggestedModel && modelSelect) {
+          const suggested = String(data.suggestedModel);
+          const opts = Array.from(modelSelect.options).map((o) => o.value);
+          if (opts.includes(suggested)) {
+            modelSelect.value = suggested;
+            persistState();
+          }
+        }
+        break;
+      }
+      case 'auto-setup-check': {
+        if (!onboardingDismissed) {
+          vscode.postMessage({ type: 'test-connection' });
+        }
         break;
       }
       case 'ollama-pull-result': {
@@ -2108,6 +2600,7 @@ function renderUnifiedDiff(diff) {
   if (!onboardingDismissed) {
     renderOnboardingWelcome();
   }
+  updatePromptTokenCount();
 
   // Request models after listener is ready so we don't miss the response
   vscode.postMessage({ type: 'get-models' });

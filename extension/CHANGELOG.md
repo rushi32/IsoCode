@@ -4,7 +4,57 @@ All notable changes to the IsoCode VS Code extension are documented here. The pr
 
 ---
 
-## [1.0.2] — Current
+## [1.1.0] — Current
+
+### Added
+
+- **Anvil Heat engine (default):** Agent mode routes through bundled Anvil kernel (Charge, Dies, Proof, HIR). Classic IsoCode ReAct loop available via `isocode.agentEngine: classic`.
+- **Model routing:** `isocode.modelSimple` / `isocode.modelComplex` settings synced to server `MODEL_SIMPLE` / `MODEL_COMPLEX` for simple vs complex query routing.
+- **Bundled Anvil kernel:** `server/vendor/anvil/kernel.js` + health-api yardstick fixture; no sibling Anvil repo required.
+- **Yardstick CI:** FakeProvider yardstick (`npm run yardstick:fake`, `npm run test:yardstick-fake`) — HIR=0 smoke without Ollama.
+- **CLI:** `npm run isocode:run -- "<task>"` thin wrapper over Anvil CLI or yardstick fake fallback.
+- **API:** `GET /anvil-status` — engine name, kernel availability, resolved root path.
+- **MCP diagnostics:** `/mcp-tools` slash command with connectivity and per-server error details.
+- **Semantic fallback:** Optional SQLite embeddings index; keyword-only fallback when better-sqlite3 unavailable.
+- **HIR / Proof badge:** Agent mode shows **Proof ✓ · HIR 0 · N steps** after Anvil Heat completes.
+- **Zero-config onboarding:** First-run wizard — install Ollama → one-click model pull → auto test → ready to chat. No npm start.
+- **Model card:** Live Yardstick benchmarks on RTX 5060 Ti 16 GB — qwen2.5-coder:7b and qwen3.6:27b both **4/4** Proof pass, HIR 0.
+
+### Changed
+
+- **ACP adapter:** Routes through Anvil when `shouldUseAnvil` applies; retains Agent+ permission semantics for autonomous edits.
+- **Embedded server:** Copies vendor Anvil kernel and fixtures at compile time.
+- **README:** Direction A positioning — local models that complete tasks, one install path, model card link.
+
+---
+
+## [1.0.3]
+
+### Added
+
+- Live agent step-state lifecycle (`planning`, `executing`, `waiting_approval`, `blocked`, `done`) rendered in the UI.
+- Deterministic retry reason events for transport/parse/tool failures.
+- Per-step tool timeout handling with stronger abort propagation.
+- Per-hunk diff interaction in approval cards (toggle/selective apply).
+- Policy guardrails MVP (tool allow/deny + denied path patterns).
+- Structured audit trail MVP for requests, state transitions, tool calls/results, and policy denials.
+- Composer prompt diagnostics + hybrid token display (`exact`/`fallback`) with estimated response budget.
+
+### Changed
+
+- Fast-path latency profile tightened for simple asks to reduce loop overhead.
+- Context retrieval ranking now blends semantic hits with path priors and recency.
+- Memory context injection now filters recent summaries by query relevance.
+- Final responses now include a compact verification summary when checks ran.
+
+### Fixed
+
+- Diff approval resume now forwards approved partial diffs end-to-end.
+- Patch validation now rejects malformed hunks earlier with actionable hints.
+
+---
+
+## [1.0.2]
 
 ### Added
 
@@ -188,6 +238,8 @@ Quick checks after `npm run compile` in `extension/`:
 [0.0.8]: https://github.com/rushi32/IsoCode/releases/tag/v0.0.8
 [0.0.7]: https://github.com/rushi32/IsoCode/releases/tag/v0.0.7
 [1.0.0]: https://github.com/rushi32/IsoCode/releases/tag/v1.0.0
+[1.1.0]: https://github.com/rushi32/IsoCode/releases/tag/v1.1.0
+[1.0.3]: https://github.com/rushi32/IsoCode/releases/tag/v1.0.3
 [1.0.2]: https://github.com/rushi32/IsoCode/releases/tag/v1.0.2
 [1.0.1]: https://github.com/rushi32/IsoCode/releases/tag/v1.0.1
 [0.0.9]: https://github.com/rushi32/IsoCode/releases/tag/v0.0.9

@@ -18,9 +18,76 @@ const watchers = new Map();
 const debounceTimers = new Map();
 const DEBOUNCE_MS = 600;
 
-function isSemanticEnabled() {
+function isConfigSemanticEnabled() {
     if (process.env.SEMANTIC_INDEX_ENABLED === '0') return false;
     return config.SEMANTIC_INDEX_ENABLED !== false;
+}
+
+function isSemanticEnabled() {
+    if (!isConfigSemanticEnabled()) return false;
+    return semanticDb.getSemanticStatus().enabled;
+}
+
+/**
+ * Detailed semantic index availability (config + SQLite + optional workspace stats).
+ * @returns {{ enabled: boolean, reason: string|null, abiMismatch: boolean, configEnabled?: boolean, chunkCount?: number, embeddingDim?: string, lastFull?: string, embeddingModel?: string, embeddingEnsure?: object, indexError?: string }}
+ */
+function getSemanticStatus(workspaceRoot) {
+    const dbStatus = semanticDb.getSemanticStatus();
+    const configEnabled = isConfigSemanticEnabled();
+
+    if (!configEnabled) {
+        return {
+            enabled: false,
+            reason: 'disabled-by-config',
+            abiMismatch: false,
+            configEnabled: false,
+        };
+    }
+
+    if (!dbStatus.enabled) {
+        return {
+            enabled: false,
+            reason: dbStatus.reason,
+            abiMismatch: dbStatus.abiMismatch,
+            configEnabled: true,
+        };
+    }
+
+    if (!workspaceRoot) {
+        return {
+            enabled: true,
+            reason: null,
+            abiMismatch: false,
+            configEnabled: true,
+        };
+    }
+
+    try {
+        const db = getDb(workspaceRoot);
+        const emb = getLastEnsureStatus();
+        return {
+            enabled: true,
+            reason: null,
+            abiMismatch: false,
+            configEnabled: true,
+            chunkCount: semanticDb.chunkCount(db),
+            embeddingDim: semanticDb.getMeta(db, 'embedding_dim'),
+            lastFull: semanticDb.getMeta(db, 'full_reindex_at'),
+            embeddingModel: emb.model,
+            embeddingEnsure: emb.ok === false ? { ok: false, message: emb.message } : { ok: true },
+        };
+    } catch (e) {
+        return {
+            enabled: true,
+            reason: null,
+            abiMismatch: false,
+            configEnabled: true,
+            chunkCount: 0,
+            indexError: e.message,
+            embeddingEnsure: getLastEnsureStatus(),
+        };
+    }
 }
 
 function hashContent(s) {
@@ -251,24 +318,16 @@ function stopWatcher(workspaceRoot) {
 }
 
 function getStatus(workspaceRoot) {
-    try {
-        const db = getDb(workspaceRoot);
-        const emb = getLastEnsureStatus();
-        return {
-            enabled: isSemanticEnabled(),
-            chunkCount: semanticDb.chunkCount(db),
-            embeddingDim: semanticDb.getMeta(db, 'embedding_dim'),
-            lastFull: semanticDb.getMeta(db, 'full_reindex_at'),
-            embeddingModel: emb.model,
-            embeddingEnsure: emb.ok === false ? { ok: false, message: emb.message } : { ok: true }
-        };
-    } catch (e) {
-        return { enabled: isSemanticEnabled(), error: e.message, chunkCount: 0, embeddingEnsure: getLastEnsureStatus() };
+    const status = getSemanticStatus(workspaceRoot);
+    if (status.indexError) {
+        return { ...status, error: status.indexError };
     }
+    return status;
 }
 
 module.exports = {
     isSemanticEnabled,
+    getSemanticStatus,
     indexFile,
     fullReindex,
     semanticSearch,
