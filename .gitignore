@@ -12,6 +12,10 @@ user-config.json
 
 # IsoCode runtime data (do NOT commit — created on first run)
 .isocode/
+.anvil/
+
+# Internal agent/dev artifacts
+.superpowers/
 
 # Legacy
 .antigravity/
@@ -47,7 +51,9 @@ server_old/
 extension_old/
 .server_old/
 .extension_old/
-cli/
+# Legacy CLI harness scripts (optional local dev)
+cli/test-*.js
+cli/e2e-test.js
 
 # Optional: exclude internal docs (uncomment if you don't want these in the repo)
 .vscodeignore
@@ -60,3 +66,4 @@ TECHNICAL_FIX_DETAILS.md
 SPEC.md
 docs/multi-ide-support-plan.md
 .idea/
+.worktrees/

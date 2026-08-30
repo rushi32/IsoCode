@@ -67,8 +67,13 @@ async function buildIndex(workspaceRoot) {
                 const ext = path.extname(entry.name).toLowerCase();
                 if (BINARY_EXT.has(ext)) continue;
                 let size = 0;
-                try { size = (await fsp.stat(fullPath)).size; } catch { }
-                files.push({ path: relPath, ext, size, dir: path.dirname(relPath) });
+                let mtimeMs = 0;
+                try {
+                    const st = await fsp.stat(fullPath);
+                    size = st.size;
+                    mtimeMs = st.mtimeMs || 0;
+                } catch { }
+                files.push({ path: relPath, ext, size, mtimeMs, dir: path.dirname(relPath) });
 
                 // Read key files
                 if (KEY_FILES.includes(entry.name) || KEY_FILES.includes(relPath)) {
@@ -131,6 +136,8 @@ function findRelevantFiles(query, index, maxFiles = 8) {
 
     const terms = query.toLowerCase().split(/[\s,.;:!?()"'`{}[\]]+/).filter(t => t.length > 2);
     const scored = [];
+    const newestMtime = Math.max(...index.files.map((f) => Number(f.mtimeMs || 0)), 0);
+    const recencyWindow = 1000 * 60 * 60 * 24 * 10; // 10 days
 
     for (const f of index.files) {
         let score = 0;
@@ -146,6 +153,10 @@ function findRelevantFiles(query, index, maxFiles = 8) {
         // Key config files get a boost
         if (KEY_FILES.some(k => f.path.endsWith(k))) score += 3;
 
+        // Path priors for common coding flows
+        if (/src\/|server\/|extension\/src\//.test(pathLower)) score += 2;
+        if (/test|spec/.test(pathLower) && terms.some((t) => /test|verify|bug|fix/.test(t))) score += 3;
+
         // Extension relevance
         if (terms.some(t => ['.ts', '.js', '.py', '.rs', '.go', '.java'].includes(`.${t}`))) {
             if (f.ext === `.${terms.find(t => ['.ts', '.js', '.py'].includes(`.${t}`))}`) score += 4;
@@ -153,6 +164,12 @@ function findRelevantFiles(query, index, maxFiles = 8) {
 
         // Size penalty for huge files
         if (f.size > 50000) score -= 2;
+
+        // Recency prior (recently edited files are often task-relevant)
+        const age = newestMtime - Number(f.mtimeMs || 0);
+        if (age >= 0 && age <= recencyWindow) {
+            score += Math.max(1, Math.round((recencyWindow - age) / (1000 * 60 * 60 * 24 * 2)));
+        }
 
         if (score > 0) {
             scored.push({ ...f, score });
@@ -242,7 +259,7 @@ async function gatherAutoContext(query, workspaceRoot, maxChars = 6000) {
             const trimmed = content.length > budget
                 ? content.slice(0, budget) + '\n...[truncated]'
                 : content;
-            parts.push(`File: ${f.path} (keyword relevance: ${f.score})\n\`\`\`\n${trimmed}\n\`\`\``);
+            parts.push(`File: ${f.path} (blended relevance: ${f.score})\n\`\`\`\n${trimmed}\n\`\`\``);
             totalChars += trimmed.length;
         } catch { }
     }

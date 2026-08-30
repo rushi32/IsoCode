@@ -10,7 +10,7 @@ info:
     Use with Accept: text/event-stream for streaming responses where noted.
     If ISOCODE_AUTH_TOKEN is configured on the server, protected endpoints require:
     Authorization: Bearer <token>
-  version: 1.0.2
+  version: 1.1.0
   contact:
     name: IsoCode
     url: https://github.com/rushi32/IsoCode
@@ -22,6 +22,7 @@ servers:
 tags:
   - name: Health
   - name: Config
+  - name: Anvil
   - name: Chat
   - name: Agent
   - name: Sessions
@@ -45,6 +46,34 @@ paths:
                   ok: { type: boolean }
                   error: { type: string, description: 'Present if ok is false' }
                   provider: { type: string }
+
+  /anvil-status:
+    get:
+      tags: [Anvil, Health]
+      summary: Anvil kernel and engine status
+      description: |
+        Reports whether the Anvil Heat kernel is available, which engine is active
+        (`anvil` or `classic`), and the resolved kernel root path.
+        No authentication required.
+      responses:
+        '200':
+          description: Anvil status
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  engine:
+                    type: string
+                    enum: [anvil, classic]
+                    description: Active agent engine from AGENT_ENGINE config
+                  available:
+                    type: boolean
+                    description: True when a loadable Anvil kernel was found
+                  root:
+                    type: string
+                    nullable: true
+                    description: Resolved filesystem path to Anvil root (bundled vendor, ANVIL_ROOT, or sibling)
 
   /models:
     get:
@@ -79,6 +108,10 @@ paths:
                 LLM_API_BASE: { type: string }
                 LLM_MODEL_ID: { type: string }
                 LLM_PROVIDER: { type: string }
+                AGENT_ENGINE: { type: string, enum: [anvil, classic] }
+                ANVIL_ROOT: { type: string }
+                MODEL_SIMPLE: { type: string, description: 'Model for simple queries (model router)' }
+                MODEL_COMPLEX: { type: string, description: 'Model for complex multi-step tasks' }
       responses:
         '200':
           content:

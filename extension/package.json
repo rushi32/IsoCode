@@ -7,7 +7,7 @@
         "type": "git",
         "url": "https://github.com/rushi32/IsoCode"
     },
-    "version": "1.0.2",
+    "version": "1.1.0",
     "engines": {
         "vscode": "^1.85.0"
     },
@@ -91,6 +91,16 @@
                     "default": "qwen2.5-coder:7b",
                     "description": "Default model ID. For Ollama use model names like 'qwen2.5-coder:7b', 'llama3.1:8b', 'codellama:13b'"
                 },
+                "isocode.modelSimple": {
+                    "type": "string",
+                    "default": "qwen2.5-coder:7b",
+                    "description": "Model for simple queries (model router). Synced to server MODEL_SIMPLE."
+                },
+                "isocode.modelComplex": {
+                    "type": "string",
+                    "default": "qwen3.6:27b",
+                    "description": "Model for complex multi-step tasks. Empty = use selected model. Synced to server MODEL_COMPLEX."
+                },
                 "isocode.shellPermissions": {
                     "type": "string",
                     "default": "ask",
@@ -135,6 +145,20 @@
                     "type": "number",
                     "default": 30,
                     "description": "Number of context messages to send to the LLM"
+                },
+                "isocode.agentEngine": {
+                    "type": "string",
+                    "default": "anvil",
+                    "enum": [
+                        "anvil",
+                        "classic"
+                    ],
+                    "description": "Agent mode engine: anvil (Charge/Dies/Proof Heat) or classic IsoCode ReAct loop"
+                },
+                "isocode.anvilRoot": {
+                    "type": "string",
+                    "default": "",
+                    "description": "Path to the Anvil repo (must contain out/kernel.js). Empty = bundled kernel, sibling ../anvil, or ANVIL_ROOT env."
                 }
             }
         }

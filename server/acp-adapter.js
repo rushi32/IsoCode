@@ -19,10 +19,34 @@
 
 const readline = require('readline');
 const axios = require('axios');
+const { shouldUseAnvil, anvilAvailable, engineName } = require('./anvilBridge');
 
 const SERVER_URL = (process.env.ISOCODE_SERVER_URL || process.env.ISOCODE_SERVER || 'http://localhost:3000').replace(/\/$/, '');
 const AUTH_TOKEN = process.env.ISOCODE_AUTH_TOKEN || '';
 const PROTOCOL_VERSION = 1;
+const ADAPTER_VERSION = '1.1.0';
+
+/** Cached /anvil-status from server (optional; local bridge is authoritative when co-located). */
+let cachedAnvilStatus = null;
+
+async function fetchAnvilStatus() {
+    try {
+        const res = await axios.get(`${SERVER_URL}/anvil-status`, { timeout: 5000, headers: authHeaders() });
+        cachedAnvilStatus = res.data || null;
+    } catch {
+        cachedAnvilStatus = null;
+    }
+    return cachedAnvilStatus;
+}
+
+function resolveEngineLabel() {
+    const localAnvil = shouldUseAnvil({ autoMode: true, decision: null });
+    const engine = cachedAnvilStatus?.engine || engineName();
+    const available = cachedAnvilStatus?.available ?? anvilAvailable();
+    if (localAnvil && available) return 'anvil';
+    if (engine === 'anvil' && !available) return 'classic (anvil unavailable)';
+    return engine;
+}
 
 function authHeaders() {
     return AUTH_TOKEN ? { Authorization: `Bearer ${AUTH_TOKEN}` } : {};
@@ -65,8 +89,10 @@ function parsePromptContent(prompt) {
 }
 
 async function handleInitialize(params, id) {
+    await fetchAnvilStatus();
     const clientVersion = params?.protocolVersion ?? 1;
     const version = Math.min(PROTOCOL_VERSION, clientVersion);
+    const engineLabel = resolveEngineLabel();
     sendResponse(id, {
         protocolVersion: version,
         agentCapabilities: {
@@ -80,7 +106,8 @@ async function handleInitialize(params, id) {
         agentInfo: {
             name: 'isocode',
             title: 'IsoCode',
-            version: '0.0.9'
+            version: ADAPTER_VERSION,
+            description: `Engine: ${engineLabel} (Anvil Heat when available; classic fallback)`
         },
         authMethods: []
     });
@@ -112,6 +139,10 @@ async function handleSessionPrompt(params, id) {
 
     inflightPrompts.set(id, { sessionId, cancelled: false });
     let responded = false;
+
+    // Agent+ permissions (auto-allow writes/shell); server routes Anvil vs classic via shouldUseAnvil.
+    const useAnvil = shouldUseAnvil({ autoMode: true, decision: null });
+    if (!cachedAnvilStatus) await fetchAnvilStatus();
 
     try {
         const res = await axios({
@@ -213,13 +244,14 @@ async function handleSessionPrompt(params, id) {
                                 });
                             }
                         } else if (type === 'diff_request') {
+                            const engineHint = useAnvil ? 'Anvil auto-applies in Agent+' : 'Agent+ auto-applies';
                             sendNotification('session/update', {
                                 sessionId: sid,
                                 update: {
                                     sessionUpdate: 'agent_message_chunk',
                                     content: {
                                         type: 'text',
-                                        text: `[Diff proposed for ${payload.filePath || 'file'}; Agent+ auto-applies]`
+                                        text: `[Diff proposed for ${payload.filePath || 'file'}; ${engineHint}]`
                                     }
                                 }
                             });

@@ -10,19 +10,27 @@ const crypto = require('crypto');
 const http = require('http');
 
 const { runAgent, compactSession, switchModel, activeAgents } = require('./agent');
+const { shouldUseAnvil, runAnvilHeat, abortHeat, anvilAvailable, engineName } = require('./anvilBridge');
 const { callLLM, streamChat, listModels, healthCheck } = require('./llm');
+const { TOOL_DEFINITIONS } = require('./tools');
+const { runTool } = require('./tools');
 const {
     detectOllamaCli,
     getOllamaInstallGuide,
     pullOllamaModel,
-    RECOMMENDED_CHAT_MODEL
+    RECOMMENDED_CHAT_MODEL,
+    isOllamaVersionSupported,
+    pickBestModel,
+    assessReadiness,
 } = require('./onboarding');
-const { PORT, LLM_API_BASE, LLM_API_KEY, LLM_PROVIDER, LLM_MODEL_ID, LLM_NATIVE_BASE, ISOCODE_AUTH_TOKEN, CORS_ALLOW_ORIGINS } = require('./config');
+const { PORT, LLM_API_BASE, LLM_API_KEY, LLM_PROVIDER, LLM_MODEL_ID, LLM_NATIVE_BASE, ISOCODE_AUTH_TOKEN, CORS_ALLOW_ORIGINS, MODEL_SIMPLE, MODEL_COMPLEX } = require('./config');
+const { pickModelForTask } = require('./model-router');
 const { listConversations, loadConversation, deleteConversation } = require('./store');
 const { estimateMessagesTokens } = require('./context-manager');
 const { getIndex, buildProjectMap } = require('./codebase');
 const semanticIndex = require('./semantic-index');
 const { ensureEmbeddingModelReady, getLastEnsureStatus } = require('./embedding-setup');
+const { writeAuditEvent } = require('./audit');
 
 const app = express();
 
@@ -127,7 +135,8 @@ app.get('/', (_req, res) => {
     <li><code>GET /onboarding/status</code> — Ollama CLI detection, models, install hints</li>
     <li><code>POST /onboarding/ollama/pull</code> — run <code>ollama pull</code> for a model</li>
     <li><code>POST /onboarding/test-sample</code> — verify LLM with a tiny prompt</li>
-    <li><code>POST /chat</code> — chat (streaming SSE) or agent mode</li>
+    <li><code>POST /chat</code> — chat (streaming SSE) or agent mode (Anvil Heat when AGENT_ENGINE=anvil)</li>
+    <li><code>GET /anvil-status</code> — Anvil kernel path and engine flag</li>
     <li><code>GET /codebase</code> — view project index</li>
     <li><code>POST /codebase/reindex</code> — refresh file index</li>
     <li><code>POST /compact</code> — compact conversation context</li>
@@ -159,7 +168,7 @@ function getSetupHints(provider) {
             installUrl: 'https://ollama.com/download',
             libraryUrl: 'https://ollama.com/library',
             pullExample: 'ollama pull qwen2.5-coder:7b',
-            caption: 'Install Ollama, then pull a model (see library). The app uses your configured API base (default http://localhost:11434/v1).'
+            caption: 'Install Ollama 0.33+, click Pull recommended model, then Test connection. The extension server is already bundled — no npm start.'
         };
     }
     if (p === 'lmstudio' || p === 'lm-studio') {
@@ -179,6 +188,15 @@ app.get('/health', async (_req, res) => {
     const result = await healthCheck();
     const setupHints = getSetupHints(result.provider);
     res.json({ ...result, setupHints });
+});
+
+app.get('/anvil-status', (_req, res) => {
+    const { resolveAnvilRoot } = require('./anvilBridge');
+    res.json({
+        engine: engineName(),
+        available: anvilAvailable(),
+        root: resolveAnvilRoot(),
+    });
 });
 
 /* ------------------------------------------------------------------ */
@@ -215,6 +233,10 @@ app.post('/config', requireAuth, (req, res) => {
         if (incoming.LLM_MODEL_ID) runtime.LLM_MODEL_ID = incoming.LLM_MODEL_ID;
         if (incoming.LLM_PROVIDER) runtime.LLM_PROVIDER = incoming.LLM_PROVIDER;
         if (typeof incoming.LLM_API_KEY === 'string') runtime.LLM_API_KEY = incoming.LLM_API_KEY;
+        if (incoming.AGENT_ENGINE) runtime.AGENT_ENGINE = incoming.AGENT_ENGINE;
+        if (incoming.ANVIL_ROOT) runtime.ANVIL_ROOT = incoming.ANVIL_ROOT;
+        if (typeof incoming.MODEL_SIMPLE === 'string') runtime.MODEL_SIMPLE = incoming.MODEL_SIMPLE;
+        if (typeof incoming.MODEL_COMPLEX === 'string') runtime.MODEL_COMPLEX = incoming.MODEL_COMPLEX;
     } catch (e) {
         console.error('[Server] Failed applying runtime config:', e.message);
     }
@@ -231,6 +253,15 @@ app.get('/mcp-status', requireAuth, async (_req, res) => {
     });
 });
 
+app.get('/mcp/tools', requireAuth, async (_req, res) => {
+    try {
+        const out = await runTool('mcp_list_tools', {}, { workspaceRoot: SERVER_WORKSPACE_ROOT, autoMode: true });
+        res.json(out || {});
+    } catch (e) {
+        res.status(500).json({ error: String(e) });
+    }
+});
+
 /* ------------------------------------------------------------------ */
 /* CHAT                                                                */
 /* ------------------------------------------------------------------ */
@@ -243,6 +274,7 @@ app.post('/chat', async (req, res) => {
         model,
         sessionId = 'default',
         decision,
+        diff,
         context,
         workspaceRoot
     } = req.body || {};
@@ -262,6 +294,15 @@ app.post('/chat', async (req, res) => {
         autoMode,
         hasDecision: decision != null,
         provider: LLM_PROVIDER
+    });
+    writeAuditEvent({
+        kind: 'chat_request',
+        sessionId,
+        autoMode: !!autoMode,
+        agentPlus: !!agentPlus,
+        hasDecision: decision != null,
+        messageLen: typeof message === 'string' ? message.length : 0,
+        model: model || null
     });
 
     if (!message && decision == null) {
@@ -351,16 +392,34 @@ app.post('/chat', async (req, res) => {
 
     try {
         console.log('[Server] Starting agent (SSE), model:', model || LLM_MODEL_ID, 'provider:', LLM_PROVIDER);
-        await runAgent({
+        const userContent = buildUserContent(message || '');
+        const resolvedModel = pickModelForTask({
+            message: userContent,
+            selectedModel: model,
+            modelSimple: MODEL_SIMPLE,
+            modelComplex: MODEL_COMPLEX,
+            fallback: LLM_MODEL_ID || 'qwen2.5-coder:7b',
+        });
+        const agentArgs = {
             sessionId,
-            message: buildUserContent(message || ''),
+            message: userContent,
             decision,
-            model,
+            decisionDiff: typeof diff === 'string' ? diff : undefined,
+            model: resolvedModel,
             agentPlus: !!agentPlus,
             workspaceRoot: resolveWorkspaceRoot(workspaceRoot),
             send,
             maxSteps: 500
-        });
+        };
+        if (shouldUseAnvil({ autoMode: true, decision })) {
+            console.log('[Server] Agent engine: anvil');
+            await runAnvilHeat(agentArgs);
+        } else {
+            if (engineName() === 'anvil' && !anvilAvailable() && decision == null) {
+                send({ type: 'thought', content: 'Anvil kernel not found; using classic IsoCode agent. Set ANVIL_ROOT or clone Anvil as a sibling of IsoCode.' });
+            }
+            await runAgent(agentArgs);
+        }
         console.log('[Server] Agent finished');
     } catch (err) {
         console.error('[Server] Agent error:', err.message);
@@ -372,6 +431,7 @@ app.post('/chat', async (req, res) => {
 
 app.post('/stop-agent', requireAuth, (req, res) => {
     const { sessionId = 'default' } = req.body || {};
+    abortHeat(sessionId);
     const state = activeAgents.get(sessionId);
     if (state) {
         state.stopRequested = true;
@@ -508,7 +568,7 @@ app.post('/codebase/reindex', requireAuth, async (req, res) => {
 app.get('/codebase/semantic-status', requireAuth, (req, res) => {
     try {
         const workspaceRoot = resolveWorkspaceRoot(req.query.root);
-        res.json(semanticIndex.getStatus(workspaceRoot));
+        res.json(semanticIndex.getSemanticStatus(workspaceRoot));
     } catch (e) {
         res.status(500).json({ error: e.message });
     }
@@ -553,6 +613,34 @@ app.get('/models', async (_req, res) => {
     }
 });
 
+app.get('/capabilities', requireAuth, async (_req, res) => {
+    try {
+        const cfg = require('./config.js');
+        const mcpServers = Array.isArray(cfg.MCP_SERVERS) ? cfg.MCP_SERVERS.map((s) => s?.name).filter(Boolean) : [];
+        const skills = ['fix workflow', 'refactor workflow', 'optimize workflow', 'compact context', 'grasp handoff'];
+        res.json({
+            modes: {
+                chatTools: true,
+                agentTools: true,
+                agentPlusTools: true
+            },
+            mcpServers,
+            skills,
+            tools: (Array.isArray(TOOL_DEFINITIONS) ? TOOL_DEFINITIONS : []).map((t) => ({
+                name: t.name,
+                description: t.description || ''
+            }))
+        });
+    } catch (e) {
+        res.json({
+            modes: { chatTools: true, agentTools: true, agentPlusTools: true },
+            mcpServers: [],
+            skills: ['fix workflow', 'refactor workflow', 'optimize workflow'],
+            tools: []
+        });
+    }
+});
+
 /* ------------------------------------------------------------------ */
 /* ONBOARDING (Ollama setup, pull, smoke test)                         */
 /* ------------------------------------------------------------------ */
@@ -575,11 +663,14 @@ app.get('/onboarding/status', async (_req, res) => {
             platform: process.platform,
             provider: LLM_PROVIDER,
             ollamaCli,
+            ollamaVersionOk: isOllamaVersionSupported(ollamaCli.version),
             health,
             embedding,
             embeddingLastStatus: getLastEnsureStatus(),
             models,
             recommendedModel: RECOMMENDED_CHAT_MODEL,
+            suggestedModel: pickBestModel(models, RECOMMENDED_CHAT_MODEL),
+            readiness: assessReadiness({ provider: LLM_PROVIDER, ollamaCli, health, models }),
             installGuide,
             setupHints: getSetupHints(LLM_PROVIDER)
         });

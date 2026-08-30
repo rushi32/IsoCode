@@ -10,6 +10,7 @@ const { applyPatch } = require('diff');
 const config = require('./config.js');
 const { memoryRead, memoryWrite, memoryList } = require('./memory.js');
 const { McpClient } = require('./mcp-client.js');
+const { writeAuditEvent } = require('./audit');
 
 let read_url, perform_browser_task, screenshot_url, browser_open, browser_screenshot,
     browser_click, browser_type, browser_extract, browser_evaluate, browser_wait,
@@ -468,16 +469,34 @@ function resolvePath(filePath, workspaceRoot) {
     if (relative.startsWith('..') || path.isAbsolute(relative)) {
         throw new Error(`Security Error: Path traversal detected. Access denied to ${filePath}`);
     }
+    const relLower = String(relative || '').replace(/\\/g, '/').toLowerCase();
+    const deniedPathPatterns = Array.isArray(config.POLICY_DENIED_PATH_PATTERNS) ? config.POLICY_DENIED_PATH_PATTERNS : [];
+    const matched = deniedPathPatterns.find((p) => relLower.includes(String(p || '').toLowerCase()));
+    if (matched) {
+        throw new Error(`Policy denied path access: "${relative}" matched "${matched}"`);
+    }
     return resolved;
 }
 
 function withPermission(toolName, actionFn, ctx = {}) {
+    const allow = Array.isArray(config.POLICY_ALLOWED_TOOLS) ? config.POLICY_ALLOWED_TOOLS : [];
+    const deny = new Set(Array.isArray(config.POLICY_DENIED_TOOLS) ? config.POLICY_DENIED_TOOLS : []);
+    if (allow.length > 0 && !allow.includes(toolName)) {
+        writeAuditEvent({ kind: 'policy_deny', tool: toolName, reason: 'not_in_allowlist' });
+        throw new Error(`Permission denied by policy allowlist: "${toolName}" is not permitted.`);
+    }
+    if (deny.has(toolName)) {
+        writeAuditEvent({ kind: 'policy_deny', tool: toolName, reason: 'in_denylist' });
+        throw new Error(`Permission denied by policy denylist: "${toolName}" is blocked.`);
+    }
     const policy = config.PERMISSIONS?.[toolName] || 'always';
     if (policy === 'never') {
+        writeAuditEvent({ kind: 'policy_deny', tool: toolName, reason: 'tool_permission_never' });
         throw new Error(`Permission denied: tool "${toolName}" is disabled by policy.`);
     }
     if (ctx.autoMode) return actionFn();
     if (policy === 'ask') {
+        writeAuditEvent({ kind: 'policy_deny', tool: toolName, reason: 'requires_user_approval' });
         throw new Error(`Permission required for "${toolName}" in normal mode. Enable agent mode or set permission to always.`);
     }
     return actionFn();
@@ -489,10 +508,64 @@ function withPermission(toolName, actionFn, ctx = {}) {
 
 let mcpConfigHash = '';
 
+function isMcpClientStale(client) {
+    if (!client) return true;
+    if (client.error) return true;
+    const proc = client.process;
+    if (!proc) return false;
+    return proc.killed || proc.exitCode != null;
+}
+
+function mcpSpawnDiagnostics(serverName, errStr, serverConfig) {
+    const hints = [];
+    if (!errStr || !/ENOENT/i.test(errStr)) return hints;
+
+    const command = String(serverConfig?.command || '');
+    const isWin = process.platform === 'win32';
+    const mentionsNpx = /npx/i.test(errStr) || /npx/i.test(command);
+
+    let hint = `MCP server "${serverName}": command not found (ENOENT)`;
+    if (mentionsNpx) {
+        hint += isWin
+            ? '. On Windows, ensure Node.js/npm are on PATH, or set command to "npx.cmd" with full path if needed.'
+            : '. Ensure Node.js is installed and npx is on PATH.';
+    } else if (isWin) {
+        hint += `. On Windows, verify "${command || 'the MCP command'}" exists or use an absolute path in MCP config.`;
+    } else {
+        hint += `. Verify "${command || 'the MCP command'}" is installed and on PATH.`;
+    }
+    hints.push(hint);
+    return hints;
+}
+
+function buildMcpConnectivitySummary(configuredServers, mcpClientsMap) {
+    const configured = configuredServers.length;
+    const connected = configuredServers.filter((s) => {
+        const c = mcpClientsMap.get(s.name);
+        return c && !c.error;
+    }).length;
+    const failed = configuredServers.filter((s) => {
+        const c = mcpClientsMap.get(s.name);
+        return c?.error;
+    }).length;
+    const pending = configured - connected - failed;
+
+    if (configured === 0) return null;
+
+    let summary = `MCP connectivity: ${connected}/${configured} server(s) connected`;
+    if (failed > 0) summary += `, ${failed} failed`;
+    if (pending > 0) summary += `, ${pending} not initialized`;
+    return summary + '.';
+}
+
 async function ensureMcpClients() {
     const servers = Array.isArray(config.MCP_SERVERS) ? config.MCP_SERVERS : [];
     // Detect config changes and re-initialize if needed
-    const newHash = JSON.stringify(servers.map(s => s?.name + ':' + s?.command));
+    const newHash = JSON.stringify(servers.map((s) => ({
+        name: s?.name || '',
+        command: s?.command || '',
+        args: Array.isArray(s?.args) ? s.args : []
+    })));
     if (newHash !== mcpConfigHash) {
         mcpConfigHash = newHash;
         // Close old clients
@@ -505,7 +578,13 @@ async function ensureMcpClients() {
 
     for (const s of servers) {
         if (!s || !s.name || !s.command) continue;
-        if (mcpClients.has(s.name)) continue;
+        const existing = mcpClients.get(s.name);
+        if (existing && !isMcpClientStale(existing)) continue;
+        if (existing) {
+            try { if (existing?.process) existing.process.kill(); } catch { }
+            mcpClients.delete(s.name);
+            console.warn(`[MCP] Reconnecting stale client: ${s.name}`);
+        }
         console.log(`[MCP] Connecting to ${s.name}: ${s.command} ${(s.args || []).join(' ')}`);
         try {
             const client = new McpClient(s.command, s.args || []);
@@ -517,7 +596,13 @@ async function ensureMcpClients() {
                 ]);
                 console.log(`[MCP] ${s.name} initialized:`, initResult ? 'ok' : 'no response');
             } catch (initErr) {
-                console.warn(`[MCP] ${s.name} init handshake failed (may still work):`, initErr.message);
+                if (client.closed || !client.process || client.process.exitCode != null) {
+                    throw new Error(`MCP initialize failed: ${initErr.message}`);
+                }
+                console.warn(`[MCP] ${s.name} init handshake failed (will still probe via tools/list):`, initErr.message);
+            }
+            if (client.closed || !client.process || client.process.exitCode != null) {
+                throw new Error('MCP process is not running after connect');
             }
             mcpClients.set(s.name, client);
             console.log(`[MCP] ${s.name} connected successfully`);
@@ -1188,12 +1273,16 @@ async function runTool(tool, args = {}, ctx = {}) {
                     const relevant = findRelevantFiles(query, index, max);
 
                     let semanticChunks = [];
+                    let semanticEnabled = false;
                     try {
                         const { semanticSearch, isSemanticEnabled } = require('./semantic-index');
-                        if (isSemanticEnabled()) {
+                        semanticEnabled = isSemanticEnabled();
+                        if (semanticEnabled) {
                             semanticChunks = await semanticSearch(WORKSPACE_ROOT, query, Math.min(16, max + 8));
                         }
-                    } catch { /* optional */ }
+                    } catch (e) {
+                        console.warn('[codebase_search] semantic search skipped:', e.message || e);
+                    }
 
                     // Also do a quick grep for the most important terms
                     const terms = query.split(/\s+/).filter(t => t.length > 3).slice(0, 3);
@@ -1213,6 +1302,7 @@ async function runTool(tool, args = {}, ctx = {}) {
 
                     return {
                         query,
+                        semanticEnabled,
                         semanticChunks: semanticChunks.map((s) => ({
                             path: s.path,
                             score: s.score,
@@ -1233,15 +1323,40 @@ async function runTool(tool, args = {}, ctx = {}) {
         case 'mcp_list_tools':
             return (async () => {
                 await ensureMcpClients();
+                const configuredServers = Array.isArray(config.MCP_SERVERS)
+                    ? config.MCP_SERVERS.filter((s) => s?.name && s?.command)
+                    : [];
                 const out = {};
                 const tools_flat = [];
+                const diagnostics = [];
+                const braveKeyPattern = /BRAVE_API_KEY|brave.*api.*key|missing.*BRAVE/i;
+
+                const connectivitySummary = buildMcpConnectivitySummary(configuredServers, mcpClients);
+                if (connectivitySummary) diagnostics.push(connectivitySummary);
+
+                for (const s of configuredServers) {
+                    if (!mcpClients.has(s.name)) {
+                        diagnostics.push(`MCP server "${s.name}": configured but not initialized yet.`);
+                    }
+                }
+
                 for (const [name, client] of mcpClients.entries()) {
+                    const serverConfig = configuredServers.find((s) => s.name === name);
                     if (client?.error) {
                         out[name] = { error: client.error };
+                        diagnostics.push(...mcpSpawnDiagnostics(name, String(client.error), serverConfig));
+                        if (braveKeyPattern.test(String(client.error))) {
+                            diagnostics.push(
+                                `MCP server "${name}": BRAVE_API_KEY is missing. Set BRAVE_API_KEY in your environment or .env file and restart the server.`
+                            );
+                        }
                         continue;
                     }
                     try {
-                        const res = await client.listTools();
+                        const res = await Promise.race([
+                            client.listTools(),
+                            new Promise((_, rej) => setTimeout(() => rej(new Error('mcp_list_tools_timeout')), 15000))
+                        ]);
                         out[name] = res;
                         const items = Array.isArray(res?.tools) ? res.tools : (Array.isArray(res) ? res : []);
                         for (const t of items) {
@@ -1249,10 +1364,35 @@ async function runTool(tool, args = {}, ctx = {}) {
                             if (toolName) tools_flat.push({ server: name, tool: toolName, description: t?.description || '' });
                         }
                     } catch (e) {
-                        out[name] = { error: String(e) };
+                        mcpClients.delete(name); // force reconnect next call
+                        const errStr = String(e);
+                        out[name] = { error: errStr };
+                        diagnostics.push(...mcpSpawnDiagnostics(name, errStr, serverConfig));
+                        if (braveKeyPattern.test(errStr)) {
+                            diagnostics.push(
+                                `MCP server "${name}": BRAVE_API_KEY is missing. Set BRAVE_API_KEY in your environment or .env file and restart the server.`
+                            );
+                        }
                     }
                 }
-                return { servers: out, tools_flat };
+                for (const [name, sv] of Object.entries(out)) {
+                    const errStr = sv?.error != null ? String(sv.error) : '';
+                    if (errStr && braveKeyPattern.test(errStr) && !diagnostics.some((d) => d.includes(`"${name}"`))) {
+                        diagnostics.push(
+                            `MCP server "${name}": BRAVE_API_KEY is missing. Set BRAVE_API_KEY in your environment or .env file and restart the server.`
+                        );
+                    }
+                }
+                return {
+                    servers: out,
+                    tools_flat,
+                    diagnostics,
+                    configured: configuredServers.length,
+                    connected: configuredServers.filter((s) => {
+                        const c = mcpClients.get(s.name);
+                        return c && !c.error;
+                    }).length,
+                };
             })();
 
         case 'mcp_call_tool':
@@ -1273,10 +1413,31 @@ async function runTool(tool, args = {}, ctx = {}) {
                     return { error: `MCP server "${server}" not available`, details: client?.error || null };
                 }
                 try {
-                    const result = await client.callTool(toolName, toolArgs);
+                    const result = await Promise.race([
+                        client.callTool(toolName, toolArgs),
+                        new Promise((_, rej) => setTimeout(() => rej(new Error('mcp_call_tool_timeout')), 25000))
+                    ]);
                     return { ok: true, server, tool: toolName, result };
                 } catch (e) {
-                    return { error: `MCP tool call failed: ${String(e)}`, server, tool: toolName };
+                    const errStr = String(e);
+                    const recoverable = /aborted|closed|timeout|ECONNRESET|EPIPE|terminated/i.test(errStr);
+                    if (recoverable) {
+                        mcpClients.delete(server);
+                        await ensureMcpClients();
+                        const retryClient = mcpClients.get(server);
+                        if (retryClient && !retryClient.error) {
+                            try {
+                                const retryResult = await Promise.race([
+                                    retryClient.callTool(toolName, toolArgs),
+                                    new Promise((_, rej) => setTimeout(() => rej(new Error('mcp_call_tool_timeout_retry')), 25000))
+                                ]);
+                                return { ok: true, server, tool: toolName, result: retryResult, retried: true };
+                            } catch (e2) {
+                                return { error: `MCP tool call failed after reconnect: ${String(e2)}`, server, tool: toolName };
+                            }
+                        }
+                    }
+                    return { error: `MCP tool call failed: ${errStr}`, server, tool: toolName };
                 }
             })();
 

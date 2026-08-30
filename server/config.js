@@ -30,6 +30,9 @@ function loadMcpServers() {
         const arr = JSON.parse(raw);
         return Array.isArray(arr) ? arr : [];
     } catch { }
+    if (Array.isArray(userConfig.MCP_SERVERS) && userConfig.MCP_SERVERS.length) {
+        return userConfig.MCP_SERVERS;
+    }
     return [];
 }
 
@@ -93,12 +96,20 @@ module.exports = {
         ...(userConfig.PERMISSIONS || {})
     },
 
+    /** anvil = IsoCode UI + Anvil Heat loop; classic = original IsoCode agent.js */
+    AGENT_ENGINE: process.env.AGENT_ENGINE || userConfig.AGENT_ENGINE || 'anvil',
+    ANVIL_ROOT: process.env.ANVIL_ROOT || process.env.ISOCODE_ANVIL_ROOT || userConfig.ANVIL_ROOT || '',
+    /** Model routing: simple vs complex queries (Task 5 will wire routing). */
+    MODEL_SIMPLE: process.env.MODEL_SIMPLE || userConfig.MODEL_SIMPLE || '',
+    MODEL_COMPLEX: process.env.MODEL_COMPLEX || userConfig.MODEL_COMPLEX || '',
+
     MCP_SERVERS: loadMcpServers(),
 
     CONTEXT_WINDOW_SIZE: process.env.CONTEXT_WINDOW_SIZE || userConfig.CONTEXT_WINDOW_SIZE || 16384,
     MAX_HISTORY_MESSAGES: process.env.MAX_HISTORY_MESSAGES || userConfig.MAX_HISTORY_MESSAGES || 30,
     /** Max tokens per agent reply for simple queries; complex queries use 4096. Override with MAX_AGENT_RESPONSE_TOKENS. */
     MAX_AGENT_RESPONSE_TOKENS: Math.max(512, parseInt(process.env.MAX_AGENT_RESPONSE_TOKENS || userConfig.MAX_AGENT_RESPONSE_TOKENS || '1536', 10) || 1536),
+    AGENT_STEP_TIMEOUT_MS: Math.max(5000, parseInt(process.env.AGENT_STEP_TIMEOUT_MS || userConfig.AGENT_STEP_TIMEOUT_MS || '90000', 10) || 90000),
     SWARM_MAX_WORKERS: parseInt(process.env.SWARM_MAX_WORKERS || userConfig.SWARM_MAX_WORKERS || '2', 10) || 2,
     SWARM_VISION_MODEL: process.env.SWARM_VISION_MODEL || userConfig.SWARM_VISION_MODEL || null,
     TEMPERATURE: process.env.TEMPERATURE || userConfig.TEMPERATURE || 0.7,
@@ -110,6 +121,25 @@ module.exports = {
         : (userConfig.SEMANTIC_INDEX_ENABLED !== false),
     /** Embedding model id (Ollama default: nomic-embed-text-v2-moe; OpenAI-compat: model name for /v1/embeddings). */
     EMBEDDING_MODEL: process.env.EMBEDDING_MODEL || userConfig.EMBEDDING_MODEL || null,
+    POLICY_ALLOWED_TOOLS: (() => {
+        const raw = process.env.POLICY_ALLOWED_TOOLS || userConfig.POLICY_ALLOWED_TOOLS || '';
+        if (Array.isArray(raw)) return raw.map((s) => String(s).trim()).filter(Boolean);
+        if (typeof raw !== 'string' || !raw.trim()) return [];
+        return raw.split(',').map((s) => s.trim()).filter(Boolean);
+    })(),
+    POLICY_DENIED_TOOLS: (() => {
+        const raw = process.env.POLICY_DENIED_TOOLS || userConfig.POLICY_DENIED_TOOLS || '';
+        if (Array.isArray(raw)) return raw.map((s) => String(s).trim()).filter(Boolean);
+        if (typeof raw !== 'string' || !raw.trim()) return [];
+        return raw.split(',').map((s) => s.trim()).filter(Boolean);
+    })(),
+    POLICY_DENIED_PATH_PATTERNS: (() => {
+        const raw = process.env.POLICY_DENIED_PATH_PATTERNS || userConfig.POLICY_DENIED_PATH_PATTERNS || ['.env', '.pem', 'id_rsa', 'credentials'];
+        if (Array.isArray(raw)) return raw.map((s) => String(s).trim()).filter(Boolean);
+        if (typeof raw !== 'string' || !raw.trim()) return [];
+        return raw.split(',').map((s) => s.trim()).filter(Boolean);
+    })(),
+    AUDIT_LOG_FILE: process.env.AUDIT_LOG_FILE || userConfig.AUDIT_LOG_FILE || path.join(process.cwd(), '.isocode', 'audit.log'),
 
     detectProvider,
     getNativeBase

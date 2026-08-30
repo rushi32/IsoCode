@@ -1,28 +1,28 @@
 # IsoCode
 
-**Local agentic AI coding assistant for VS Code.** ReAct-style agent that reads, edits, and runs tools in your workspace—runs on Ollama, LM Studio, or any OpenAI-compatible API. No cloud required.
+**Local agentic AI coding assistant for VS Code.** Agent mode runs **Anvil Heat** (Charge, Dies, Proof, HIR) so open-weight models finish real edits—not just chat. Runs on Ollama or LM Studio. No cloud required.
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT) [![VS Code](https://img.shields.io/badge/VS%20Code-1.85%2B-blue)](https://code.visualstudio.com/) [![Node](https://img.shields.io/badge/Node-18%2B-green)](https://nodejs.org/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT) [![VS Code](https://img.shields.io/badge/VS%20Code-1.85%2B-blue)](https://code.visualstudio.com/) [![HIR](https://img.shields.io/badge/HIR-0-brightgreen)](docs/model-card.md) [![Node](https://img.shields.io/badge/Node-18%2B-green)](https://nodejs.org/)
 
 ---
 
 ## Screenshot & Demo
 
-**IsoCode in VS Code — Chat, Agent, and Agent+**
+![IsoCode chat interface in VS Code sidebar](../assets/isocode-ui.png)
 
-![IsoCode chat interface in VS Code sidebar](assets/isocode-ui.png)
-
-**Demo video (≈1 min): [Watch here](assets/IsoCode-demo.mp4)**
+**Demo:** [Watch IsoCode in action](../assets/IsoCode-demo.mp4)
 
 ## What it does
 
-IsoCode is a **local-first** coding agent inside VS Code. You get:
+| Mode | Behavior |
+|------|----------|
+| **Chat** | Streaming Q&A with your local model |
+| **Agent** | Anvil Heat — plan, edit with Dies, verify with Proof; diff approval |
+| **Agent+** | Same engine, autonomous edits |
 
-- **Chat** — Direct Q&A with your local model (streaming).
-- **Agent** — Multi-step ReAct loop: plan → act (read/write files, search, shell, git, lint, test) → observe. Proposes file edits as diffs; you approve or reject.
-- **Agent+** — Same agent with full autonomy: auto-applies edits, more steps, no approval prompts.
+**One install:** VSIX bundles the agent server and Anvil kernel — no `npm start`. Install Ollama 0.33+, pull one model, open the sidebar.
 
-All inference runs on your machine (Ollama, LM Studio) or your own API key (OpenAI). The server and extension are open source; no telemetry, no locked-in cloud.
+See the root **[README](../readme.md)** and **[CHANGELOG](CHANGELOG.md)** for v1.1.0 details. Benchmarks: **[model card](../docs/model-card.md)**.
 
 ---
 

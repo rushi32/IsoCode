@@ -2,10 +2,12 @@
 
 <p align="center">
   <a href="https://code.visualstudio.com/"><img src="https://img.shields.io/badge/VS%20Code-1.85%2B-blue" alt="VS Code"/></a>
+  <img src="https://img.shields.io/badge/HIR-0-brightgreen" alt="HIR 0 on Yardstick"/>
+  <img src="https://img.shields.io/badge/Proof-passing-brightgreen" alt="Proof passing"/>
+  <img src="https://img.shields.io/badge/Yardstick-4%2F4%20%2827B%29-brightgreen" alt="Yardstick 4/4"/>
   <img src="https://img.shields.io/badge/ACP-ready-7A42F4" alt="ACP ready"/>
-  <img src="https://img.shields.io/badge/OpenAPI-3.0.3-85EA2D" alt="OpenAPI 3.0.3"/>
   <a href="https://nodejs.org/"><img src="https://img.shields.io/badge/Node-18%2B-green" alt="Node 18+"/></a>
-  <img src="https://img.shields.io/badge/Local%20LLMs-Ollama%20%7C%20LM%20Studio-black" alt="Local LLMs"/>
+  <img src="https://img.shields.io/badge/Local%20LLMs-Ollama%20%0.33%2B-black" alt="Ollama 0.33+"/>
 </p>
 
 <p align="center">
@@ -18,39 +20,40 @@
 
 ---
 
-## Screenshot & Demo
+## Local models that actually complete tasks
 
-**IsoCode in VS Code — Chat, Agent, and Agent+**
+IsoCode is a **local-first** coding agent for VS Code. Agent mode runs on **Anvil Heat** by default — Charge (context budget), Dies (tools), Proof (tests), and HIR (human intervention rate) — so open-weight models finish real edits instead of stopping at chat.
+
+| VRAM | Recommended setup | Yardstick (measured) |
+|------|-------------------|----------------------|
+| **16 GB** | `qwen3.6:27b` (CPU offload) or `qwen2.5-coder:7b` | 27B: 4/4 · 7B: 4/4 on RTX 5060 Ti |
+| **24 GB+** | `qwen3.6:27b` fully on GPU; set `isocode.modelComplex` | Best local parity |
+| **8–12 GB** | `qwen2.5-coder:7b` only | 4/4 with Anvil kernel + Ollama 0.33+ |
+| **CI / no GPU** | `ANVIL_FAKE=1` or `npm run yardstick:fake` | FakeProvider HIR=0, Proof ✓ |
+
+See the **[model card](docs/model-card.md)** for Yardstick HIR, Proof pass rates, and live benchmark fill-in.
 
 ![IsoCode chat interface in VS Code sidebar](assets/isocode-ui.png)
 
-**Demo video (≈1 min): [Watch here](assets/IsoCode-demo.mp4)**
-
-## What it does
-
-IsoCode is a **local-first** coding agent inside VS Code. You get:
-
-- **Chat** — Direct Q&A with your local model (streaming).
-- **Agent** — Multi-step ReAct loop: plan → act (read/write files, search, shell, git, lint, test) → observe. Proposes file edits as diffs; you approve or reject.
-- **Agent+** — Same agent with full autonomy: auto-applies edits, more steps, no approval prompts.
-
-All inference runs on your machine (Ollama, LM Studio) or your own API key (OpenAI). The server and extension are open source; no telemetry, no locked-in cloud.
+**Demo:** [Watch IsoCode in action](assets/IsoCode-demo.mp4)
 
 ---
 
-## Why IsoCode vs other AI IDEs
+## One install path
 
-Many IDEs and coding assistants rely on **cloud APIs and API keys**: your code and requests go to third-party services, usage is metered, and you depend on their pricing and policies.
+Install the VSIX — **no npm start, no config files, no sibling repos**.
 
-| | **IsoCode** | **Other AI IDEs (cloud / API-key based)** |
-|---|-------------|------------------------------------------|
-| **Where it runs** | VS Code (or any editor with the extension) | Often tied to a specific IDE or SaaS |
-| **AI** | Your own models (Ollama, LM Studio) or your API key | Vendor’s cloud models; optional bring-your-own in some |
-| **Cost** | Free (you pay for hardware or your own API if you choose) | Typically subscription or per-use API costs |
-| **Privacy** | Code stays on your machine or your API; no required cloud | Code and prompts may be sent to vendor services |
-| **Lock-in** | Open source; switch editors or models anytime | Tied to vendor product and pricing |
+1. Install **[Ollama 0.33+](https://ollama.com/download)** (only external dependency).
+2. Open **IsoCode** sidebar → click **Get started model** if prompted (~5 GB download).
+3. Switch to **Agent** mode and ask it to edit code — Proof and HIR show when the heat completes.
 
-Use **IsoCode** when you want a local-first agent (plan → edit → approve) inside your editor, with no required subscription and no required cloud. Use other AI IDEs when you prefer their integrated experience and are fine with their API keys and data policies.
+The embedded server and Anvil kernel ship inside the extension. MCP and semantic search are **optional**.
+
+**Classic fallback:** Set `isocode.agentEngine` to `classic` for the original IsoCode ReAct loop, or when the Anvil kernel is unavailable.
+
+**MCP:** Enable `isocode.mcpEnabled` and configure `isocode.mcpConfig` for Model Context Protocol tools. Use `/mcp-tools` in chat for connectivity diagnostics.
+
+**ACP:** Run `npm run acp-adapter` to use IsoCode from any [ACP](https://agentclientprotocol.com/)-compatible IDE (Zed, JetBrains, Neovim). The adapter routes through Anvil when available; Agent+ permission semantics apply for autonomous edits.
 
 ---
 
@@ -58,90 +61,113 @@ Use **IsoCode** when you want a local-first agent (plan → edit → approve) in
 
 | Area | Details |
 |------|---------|
-| **Modes** | Chat (streaming), Agent (diff approval), Agent+ (autonomous, optional swarm delegation) |
-| **Commands** | Explain Selection (command palette), slash commands: /new, /compact, /sessions, /help |
-| **Tools** | `read_file`, `write_file`, `replace_in_file`, `apply_diff`, `codebase_search`, `search_files`, `list_files`, `glob_files`, `run_shell`, `run_lint`, `run_tests`, `git_status` / `git_diff` / `git_commit` / `git_log` / `git_branch`, `memory_read` / `memory_write`, browser (screenshot, click, type, extract), MCP tools |
-| **Context** | Add files to context, @-mention, auto-gather from codebase; project rules from `.isocode/rules.md`, `AGENTS.md`, `.cursorrules` |
-| **Stack** | Node.js server (Express) + VS Code extension (TypeScript); supports Ollama, LM Studio, OpenAI-compatible APIs |
+| **Modes** | Chat (streaming), Agent (Anvil Heat + diff approval), Agent+ (autonomous edits) |
+| **Engine** | Anvil Heat (Charge / Dies / Proof / HIR badge in UI) with classic IsoCode fallback |
+| **Model routing** | Simple vs complex query routing via `isocode.modelSimple` / `isocode.modelComplex` |
+| **Tools** | read/write/splice, search, shell, git, lint, test, browser, MCP |
+| **Context** | @-mention files, semantic codebase search (optional SQLite fallback) |
+| **CLI** | `npm run isocode:run -- "your task"` — thin wrapper over Anvil CLI or yardstick smoke |
 
 ---
 
 ## Requirements
 
-- **Node.js** 18+
+- **Node.js** 18+ (for development / CLI / ACP adapter)
 - **VS Code** 1.85+
-- **LLM**: [Ollama](https://ollama.ai/) (e.g. `ollama pull qwen2.5-coder:7b`), [LM Studio](https://lmstudio.ai/), or any OpenAI-compatible endpoint
+- **LLM:** [Ollama](https://ollama.ai/) or [LM Studio](https://lmstudio.ai/)
 
 ---
 
 ## Install
 
-### 1. Clone and run the server
+### From VSIX (recommended)
+
+```bash
+cd extension
+npm install
+npm run compile
+npx @vscode/vsce package --no-dependencies
+# Extensions view → ⋯ → Install from VSIX → isocode-local-1.1.0.vsix
+```
+
+### From source (development)
 
 ```bash
 git clone https://github.com/rushi32/IsoCode.git
 cd IsoCode
 npm install
-cp .env.example .env
-# Edit .env if needed (LLM_API_BASE, LLM_MODEL_ID)
-npm start
+cd extension && npm install && npm run compile
 ```
 
-Server runs at `http://localhost:3000` by default.
+Open the `extension` folder in VS Code → **F5** (Extension Development Host) → open the **IsoCode** sidebar.
 
-### 2. Run the extension (development)
+### Manual server (optional)
 
-In a separate terminal:
+If you disable the embedded server (`isocode.useEmbeddedServer: false`):
 
 ```bash
-cd IsoCode/extension
 npm install
-npm run compile
-```
-
-Open the `extension` folder in VS Code → press **F5** (Extension Development Host) → open the **IsoCode** sidebar from the activity bar.
-
-### 3. Configure (optional)
-
-- **Server:** `.env` — `LLM_API_BASE` (e.g. `http://localhost:11434/v1` for Ollama), `LLM_MODEL_ID`, `PORT`.
-- **Extension:** VS Code Settings → search “IsoCode” — set **Server URL** if not `http://localhost:3000`.
-
-### Security Configuration (recommended)
-
-Enable bearer-token protection for sensitive server endpoints:
-
-```bash
-# .env
-ISOCODE_AUTH_TOKEN=change-this-to-a-long-random-token
-```
-
-When token auth is enabled:
-
-- Include `Authorization: Bearer <token>` on protected API calls (`/chat`, `/config`, `/stop-agent`, `/sessions`, `/codebase`, etc.).
-- For ACP adapter usage, provide the same token in the adapter environment:
-
-```bash
-ISOCODE_SERVER_URL=http://localhost:3000
-ISOCODE_AUTH_TOKEN=change-this-to-a-long-random-token
-npm run acp-adapter
-```
-
-Optional CORS hardening (extra origins, comma-separated):
-
-```bash
-CORS_ALLOW_ORIGINS=http://localhost:5173,http://127.0.0.1:5173
+cp .env.example .env
+npm start
+# Set isocode.serverUrl to http://localhost:3000
 ```
 
 ---
 
 ## Usage
 
-1. Open the IsoCode view (sidebar).
+1. Open the IsoCode sidebar.
 2. Choose **Chat**, **Agent**, or **Agent+**.
-3. Select a model (dropdown; populated from your server).
-4. Type your request. In Agent/Agent+ the assistant will plan, call tools, and (in Agent mode) propose diffs for you to approve.
+3. Select a model (dropdown populated from your LLM backend).
+4. Type your request. Agent mode runs Anvil Heat; diffs appear for approval in Agent mode, auto-applied in Agent+.
 
-Project-specific instructions: add `.isocode/rules.md` in your workspace. Optional MCP servers: configure in the extension settings or `.isocode/mcp-servers.json`.
+**CLI task runner:**
+
+```bash
+npm run isocode:run -- "Add getHealth that returns { ok: true }"
+# CI smoke (no Ollama):
+npm run isocode:run -- --fake
+```
+
+**ACP adapter:**
+
+```bash
+ISOCODE_SERVER_URL=http://localhost:3000 npm run acp-adapter
+```
+
+Project rules: `.isocode/rules.md`, `AGENTS.md`, or `.cursorrules` in your workspace.
+
+---
+
+## Configuration
+
+| Setting | Default | Purpose |
+|---------|---------|---------|
+| `isocode.agentEngine` | `anvil` | `anvil` or `classic` |
+| `isocode.modelSimple` | `qwen2.5-coder:7b` | Model for simple queries |
+| `isocode.modelComplex` | `qwen3.6:27b` | Model for complex multi-step tasks |
+| `isocode.defaultModel` | `qwen2.5-coder:7b` | UI dropdown default |
+| `isocode.useEmbeddedServer` | `true` | Bundled server (recommended) |
+
+Server env (`.env`): `LLM_API_BASE`, `LLM_MODEL_ID`, `MODEL_SIMPLE`, `MODEL_COMPLEX`, `AGENT_ENGINE`, `ANVIL_ROOT`.
+
+---
+
+## Publish extension (VSIX prep)
+
+From repo root after changes:
+
+```bash
+cd extension
+npm install
+npm run compile          # copies server/ + vendor/anvil into extension/server/
+npm audit --omit=dev
+npx @vscode/vsce package --no-dependencies
+```
+
+Output: `extension/isocode-local-1.1.0.vsix`. Install locally or upload to the [VS Code Marketplace](https://marketplace.visualstudio.com/manage).
+
+Verify bundled server: `extension/server/index.js` and `extension/server/vendor/anvil/kernel.js` exist after compile.
 
 ---
 
@@ -149,35 +175,25 @@ Project-specific instructions: add `.isocode/rules.md` in your workspace. Option
 
 ```
 IsoCode/
-├── assets/              # Screenshot & demo video
-├── docs/                # Documentation (docs/index.html)
-├── server/              # Agent server (Node)
-│   ├── index.js         # HTTP + SSE
-│   ├── agent.js         # ReAct loop
-│   ├── acp-adapter.js   # ACP stdio adapter (for Zed, JetBrains ACP, etc.)
-│   ├── tools.js         # Tool implementations
-│   ├── llm.js           # Ollama / LM Studio / OpenAI
-│   ├── config.js        # Env + user-config
-│   └── ...
-├── extension/           # VS Code extension
-│   ├── src/             # TypeScript
-│   ├── media/           # Webview UI, styles
-│   └── package.json
-├── .env.example
-├── CONTRIBUTING.md
-├── OPEN_SOURCE_GUIDE.md
-└── LICENSE
+├── cli/                 # isocode-run.js task wrapper
+├── docs/                # index.html, api-spec.yaml, model-card.md
+├── server/              # Agent server + Anvil bridge
+│   ├── anvilBridge.js   # Anvil Heat routing
+│   ├── acp-adapter.js   # ACP stdio adapter
+│   └── vendor/anvil/    # Bundled Anvil kernel
+├── extension/           # VS Code extension (embedded server)
+├── tests/               # node:test suites (bridge, yardstick, e2e)
+└── .github/workflows/   # CI (yardstick fake, no Ollama)
 ```
 
 ---
 
 ## Docs
 
-- **[Documentation](docs/index.html)** — Full docs (modes, tools, configuration, security)
-- **[API spec](docs/api-spec.yaml)** — OpenAPI 3 spec for building other IDE clients
-- **ACP adapter** — Use IsoCode in any [ACP](https://agentclientprotocol.com/)-compatible IDE (Zed, JetBrains, Neovim, Emacs): run `npm run acp-adapter` with the server URL in `ISOCODE_SERVER_URL`; see [Integrating other IDEs](docs/index.html#integrating-other-ides)
+- **[Documentation](docs/index.html)** — Modes, tools, configuration, security
+- **[API spec](docs/api-spec.yaml)** — OpenAPI 3 (`GET /anvil-status`, `/chat`, `/config`)
+- **[Model card](docs/model-card.md)** — Yardstick HIR benchmarks
 - [Contributing](CONTRIBUTING.md)
-- [Publishing (GitHub, VS Code Marketplace)](https://marketplace.visualstudio.com/items?itemName=isocode.isocode-local)
 
 ---
 
